@@ -50,7 +50,7 @@ impl AnnState {
         }
     }
 
-    fn encode(self) -> u8 {
+    pub(crate) fn encode(self) -> u8 {
         match self {
             Self::NotBuilt => 0,
             Self::Building => 1,
@@ -59,7 +59,7 @@ impl AnnState {
         }
     }
 
-    fn decode(raw: u8) -> Self {
+    pub(crate) fn decode(raw: u8) -> Self {
         match raw {
             2 => Self::Ready,
             1 => Self::Building,
