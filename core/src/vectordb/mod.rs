@@ -4,6 +4,7 @@ pub mod config;
 pub(crate) mod identity;
 pub mod remote;
 pub(crate) mod store;
+pub(crate) mod sync;
 pub mod transport;
 
 pub use ann::{AnnBackend, AnnState, LocalAnn};
@@ -18,6 +19,7 @@ pub use store::{
     atomic_write_json, merge_metadata_atomic, ChunkMetadata, SearchResult, StoreStats, VectorStore,
     PATH_REWRITE_BATCH,
 };
+pub use sync::SyncReport;
 
 // Crash-atomic JSON writers outside this module (`FileMetaStore::save`)
 // reuse the same transient-rename classification and retry budget instead

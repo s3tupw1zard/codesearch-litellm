@@ -172,6 +172,19 @@ impl SharedStores {
         self
     }
 
+    /// Flush staged remote-vector work outside the write guard.
+    ///
+    /// Callers must not hold `vector_store.write()`: the flush performs network
+    /// I/O, and `AnnBackend` documents that its mutation methods only stage.
+    /// A failed flush surfaces the outage; the durable ledger keeps the marks,
+    /// so the next open or flush retries exactly the unconfirmed work.
+    pub async fn flush_vector_backend(&self) -> Result<()> {
+        let store = self.vector_store.read().await;
+        let result = store.flush_backend();
+        drop(store);
+        result
+    }
+
     /// Acquire one heavy-job permit, or `None` when no gate is attached
     /// (standalone processes keep their previous unbounded behaviour).
     ///

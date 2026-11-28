@@ -117,6 +117,17 @@ pub enum IndexCommands {
         alias: String,
     },
 
+    /// Report remote synchronisation state (dry run, no writes)
+    Sync {
+        /// Project path (defaults to the current directory)
+        #[arg(default_value = ".")]
+        path: Option<PathBuf>,
+
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Remove stale entries from repos.json (relocates moved repos first)
     Prune,
 }
@@ -1361,6 +1372,9 @@ pub async fn run(cancel_token: CancellationToken) -> Result<()> {
                         }
                     }
                     IndexCommands::Compact { alias } => compact_via_api(&alias).await,
+                    IndexCommands::Sync { path, json } => {
+                        crate::index::sync_report(path, json).await
+                    }
                     IndexCommands::Prune => crate::index::prune_index().await,
                 }
             } else {
