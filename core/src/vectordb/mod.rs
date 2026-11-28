@@ -2,6 +2,7 @@ pub mod ann;
 pub mod compact;
 pub mod config;
 pub(crate) mod identity;
+pub mod remote;
 pub(crate) mod store;
 pub mod transport;
 
@@ -11,6 +12,7 @@ pub use config::{
     VectorBackendError,
 };
 pub use identity::is_backend_metadata_key;
+pub use remote::{ChunkMetadataProvider, RemoteAnn, RemoteAnnSettings, RemoteChunkMetadata};
 pub(crate) use store::INDEX_NOT_BUILT_MSG;
 pub use store::{
     atomic_write_json, merge_metadata_atomic, ChunkMetadata, SearchResult, StoreStats, VectorStore,
