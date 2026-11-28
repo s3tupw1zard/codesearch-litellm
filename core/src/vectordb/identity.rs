@@ -189,3 +189,7 @@ pub(crate) fn read_generation(db_path: &Path) -> u64 {
         .and_then(|json| json.get(KEY_GENERATION).and_then(|v| v.as_u64()))
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+#[path = "identity_tests.rs"]
+mod tests;

@@ -164,7 +164,7 @@ async fn request(
             .post(endpoint.clone())
             .json(&body)
             .timeout(Duration::from_secs(config.embed_timeout_secs));
-        if let Ok(key) = std::env::var("CODESEARCH_EMBED_API_KEY") {
+        if let Ok(key) = std::env::var(config.api_key_env()) {
             if !key.is_empty() {
                 request = request.bearer_auth(key);
             }
@@ -184,9 +184,12 @@ async fn request(
         }
         if !(status.as_u16() == 429 || status.is_server_error()) || attempt == 3 {
             let hint = match status.as_u16() {
-                401 | 403 => "check CODESEARCH_EMBED_API_KEY and endpoint permissions",
-                400 | 404 | 422 => "check embedding base URL, model and dimensions",
-                _ => "endpoint unavailable or retry budget exhausted",
+                401 | 403 => format!(
+                    "check the environment variable named by --embed-api-key-env ({}) and endpoint permissions",
+                    config.api_key_env()
+                ),
+                400 | 404 | 422 => "check embedding base URL, model and dimensions".to_owned(),
+                _ => "endpoint unavailable or retry budget exhausted".to_owned(),
             };
             bail!(
                 "Remote embedding request failed (HTTP {}): {hint}",
@@ -231,7 +234,10 @@ fn validate_response(response: Response, count: usize, dimensions: usize) -> Res
             expected = datum.embedding.len();
         }
         if expected == 0 || datum.embedding.len() != expected {
-            bail!("Embedding response dimension mismatch");
+            bail!(
+                "Embedding response dimension mismatch: expected {expected}, received {}",
+                datum.embedding.len()
+            );
         }
         let mut vector = datum.embedding;
         if vector.iter().any(|v| !v.is_finite()) {

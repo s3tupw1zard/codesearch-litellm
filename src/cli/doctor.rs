@@ -443,7 +443,9 @@ fn is_remote_index(db_path: &Path) -> bool {
         .ok()
         .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
         .is_some_and(|json| {
-            json.get("embedding_provider").and_then(|v| v.as_str()) == Some("openai")
+            json.get("embedding_provider")
+                .and_then(|v| v.as_str())
+                .is_some_and(crate::embed::EmbedConfig::is_remote_provider)
         })
 }
 

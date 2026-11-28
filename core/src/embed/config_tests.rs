@@ -43,3 +43,72 @@ fn transforms_truncate_on_utf8_boundary_and_isolate_identity() {
     assert_ne!(config.fingerprint(), remote().fingerprint());
     assert!(!config.fingerprint().contains('/'));
 }
+
+#[test]
+fn litellm_is_a_remote_provider_with_its_own_fingerprint_identity() {
+    let openai = EmbedConfig {
+        embed_dimensions: Some(4096),
+        ..remote()
+    };
+    let litellm = EmbedConfig {
+        embed_provider: Some("litellm".into()),
+        ..openai.clone()
+    };
+    assert!(litellm.remote() && litellm.validate().is_ok());
+    assert_eq!(litellm.provider(), "litellm");
+    assert!(litellm.fingerprint().starts_with("litellm-"));
+    assert!(openai.fingerprint().starts_with("openai-"));
+    assert_ne!(litellm.fingerprint(), openai.fingerprint());
+
+    let mut changed = litellm.clone();
+    changed.embed_dimensions = Some(1024);
+    assert_ne!(changed.fingerprint(), litellm.fingerprint());
+    let mut changed = litellm.clone();
+    changed.embed_query_prefix = "Instruct: search\nQuery: ".into();
+    assert_ne!(changed.fingerprint(), litellm.fingerprint());
+    let mut changed = litellm.clone();
+    changed.embed_document_prefix = "passage: ".into();
+    assert_ne!(changed.fingerprint(), litellm.fingerprint());
+}
+
+#[test]
+fn api_key_is_configured_only_as_an_environment_variable_name() {
+    for bad in ["", "KEY-WITH-DASH", "SOME KEY", "key=value"] {
+        let config = EmbedConfig {
+            embed_api_key_env: bad.into(),
+            ..remote()
+        };
+        assert!(config.validate().is_err(), "accepted key env name {bad:?}");
+    }
+    let config = EmbedConfig {
+        embed_api_key_env: "QA_LITELLM_EMBED_KEY".into(),
+        ..remote()
+    };
+    assert!(config.validate().is_ok());
+    assert_eq!(config.api_key_env(), "QA_LITELLM_EMBED_KEY");
+}
+
+#[test]
+#[serial_test::serial]
+fn secret_value_never_reaches_config_fingerprint_or_metadata_json() {
+    let _env = crate::testing::EnvRestore::set(&[("QA_FINGERPRINT_SECRET", "top-secret-value")]);
+    let config = EmbedConfig {
+        embed_provider: Some("litellm".into()),
+        embed_dimensions: Some(4096),
+        embed_query_prefix: "query: ".into(),
+        embed_document_prefix: "document: ".into(),
+        embed_api_key_env: "QA_FINGERPRINT_SECRET".into(),
+        ..remote()
+    };
+    config.validate().unwrap();
+    let serialized = serde_json::to_string(&config).unwrap();
+    let debug = format!("{config:?}");
+    for text in [
+        serialized.as_str(),
+        debug.as_str(),
+        config.fingerprint().as_str(),
+    ] {
+        assert!(!text.contains("top-secret-value"));
+    }
+    assert!(serialized.contains("QA_FINGERPRINT_SECRET"));
+}

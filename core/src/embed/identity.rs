@@ -1,4 +1,4 @@
-use super::{active_config, ModelType};
+use super::{active_config, EmbedConfig, ModelType};
 use anyhow::{bail, Result};
 use std::path::Path;
 
@@ -77,7 +77,11 @@ impl EmbeddingModel {
     pub fn backend_fingerprint(&self) -> String {
         match self {
             Self::Local(model) => format!("fastembed:{}", model.short_name()),
-            Self::ActiveRemote => format!("openai:{}", active_config().fingerprint()),
+            Self::ActiveRemote => format!(
+                "{}:{}",
+                active_config().provider(),
+                active_config().fingerprint()
+            ),
         }
     }
     pub fn cache_identity(&self) -> Result<String> {
@@ -98,7 +102,10 @@ impl EmbeddingModel {
                 obj.remove("embedding_fingerprint");
             }
             Self::ActiveRemote => {
-                obj.insert("embedding_provider".into(), "openai".into());
+                obj.insert(
+                    "embedding_provider".into(),
+                    active_config().provider().into(),
+                );
                 obj.insert(
                     "model_short_name".into(),
                     active_config().model.clone().into(),
@@ -115,7 +122,11 @@ impl EmbeddingModel {
     pub fn from_index_metadata(path: &Path) -> Option<Self> {
         let data: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path.join("metadata.json")).ok()?).ok()?;
-        if data.get("embedding_provider").and_then(|v| v.as_str()) == Some("openai") {
+        if data
+            .get("embedding_provider")
+            .and_then(|v| v.as_str())
+            .is_some_and(EmbedConfig::is_remote_provider)
+        {
             return Some(Self::ActiveRemote);
         }
         ModelType::parse(data.get("model_short_name")?.as_str()?).map(Self::Local)
@@ -147,8 +158,9 @@ impl EmbeddingModel {
             anyhow::anyhow!("Embedding strategy mismatch; rebuild this index with --force using the active provider, model and input configuration")
         };
         match provider {
-            "openai" => {
+            "openai" | "litellm" => {
                 if !active_config().remote()
+                    || active_config().provider() != provider
                     || data.get("model_short_name").and_then(|v| v.as_str())
                         != Some(&active_config().model)
                     || data.get("embedding_fingerprint").and_then(|v| v.as_str())

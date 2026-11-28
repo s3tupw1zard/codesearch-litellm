@@ -1428,8 +1428,8 @@ impl IndexManager {
             .get("embedding_provider")
             .and_then(|value| value.as_str())
             .unwrap_or("fastembed");
-        let strategy_changed =
-            (recorded_provider == "openai") != crate::embed::active_config().remote();
+        let strategy_changed = crate::embed::EmbedConfig::is_remote_provider(recorded_provider)
+            != crate::embed::active_config().remote();
         let model_override = model_override.or_else(|| {
             (strategy_changed || crate::embed::active_config().remote())
                 .then(EmbeddingModel::default)

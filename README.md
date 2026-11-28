@@ -225,7 +225,13 @@ The base URL must include the API prefix (for example `/v1`); codesearch appends
 `/embeddings`. Credentials in URLs are rejected. `setup` probes the endpoint and
 persists only nonsecret defaults; it downloads no local model. `doctor` validates
 the active provider and probes remote inference. The key is read only from
-`CODESEARCH_EMBED_API_KEY` and may be omitted for unauthenticated servers.
+`CODESEARCH_EMBED_API_KEY` — or from the variable named by
+`CODESEARCH_EMBED_API_KEY_ENV` — and may be omitted for unauthenticated servers.
+`--embed-provider litellm` selects the same OpenAI-compatible transport while
+recording `litellm` as the provider identity in the embedding fingerprint, so an
+index built through LiteLLM is never confused with a direct OpenAI-compatible
+one. The remote model name (for example `go-qwen3-embedding-8b`) always comes
+from configuration and is never compiled in.
 **Privacy:** remote mode sends source chunks and queries to the configured
 endpoint and any backend it forwards to. Choose services appropriate for your
 code's confidentiality requirements.
@@ -722,9 +728,10 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `CODESEARCH_CACHE_MAX_MEMORY` | Embedding cache MB (default: 500) |
 | `CODESEARCH_MAX_LMDB_MAP_SIZE_MB` | Hard cap (MB) for LMDB auto-resize on `MDB_MAP_FULL`, applied to both the vector store and the persistent embedding cache (default: 16384 = 16GB; clamped to at least 1024). Raise this for very large corpora (millions of chunks) that legitimately exceed the default cap — see #189. |
 | `CODESEARCH_BATCH_SIZE` | Local ONNX embedding batch size |
-| `CODESEARCH_EMBED_PROVIDER` | `fastembed` (default) or `openai`; one active strategy per process/install (`--embed-provider`) |
+| `CODESEARCH_EMBED_PROVIDER` | `fastembed` (default), `openai` or `litellm` (both OpenAI-compatible HTTP); one active strategy per process/install (`--embed-provider`) |
 | `CODESEARCH_EMBED_BASE_URL` | Explicit OpenAI-compatible API base URL, e.g. `http://localhost:4000/v1`; no default (`--embed-base-url`) |
 | `CODESEARCH_EMBED_API_KEY` | Optional bearer key for embedding requests; environment only, never persisted |
+| `CODESEARCH_EMBED_API_KEY_ENV` | Name of the environment variable that holds the optional bearer key (default: `CODESEARCH_EMBED_API_KEY`; `--embed-api-key-env`). Only the name is configured |
 | `CODESEARCH_EMBED_DIMENSIONS` | Optional requested remote dimensions; otherwise discovered once by a probe (`--embed-dimensions`) |
 | `CODESEARCH_EMBED_BATCH_SIZE` | Remote inputs per HTTP request (default: 32; `--embed-batch-size`) |
 | `CODESEARCH_EMBED_TIMEOUT_SECS` | Remote operation deadline including queue/retries (default: 30; `--embed-timeout-secs`) |
