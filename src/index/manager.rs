@@ -779,6 +779,9 @@ impl IndexManager {
                     let mut fts = stores.fts_store.write().await;
                     fts.clear()?;
                 }
+                // The wipe is only staged in the remote backend: send it now
+                // that the write guard is gone.
+                stores.flush_vector_backend().await?;
             }
         }
 
@@ -875,6 +878,12 @@ impl IndexManager {
         {
             let mut fts_store = stores.fts_store.write().await;
             fts_store.commit()?;
+        }
+
+        // The tombstones above are staged, not sent: flush them once outside
+        // every write guard (no-op for the local backend).
+        if !deleted_files.is_empty() {
+            stores.flush_vector_backend().await?;
         }
 
         // Chunk changed files — in bounded batches, not one unbounded pass.
@@ -1231,6 +1240,9 @@ impl IndexManager {
             if embed_model == EmbeddingModel::ActiveRemote {
                 stores.vector_store.write().await.build_index()?;
             }
+            // One flush per batch, outside every write guard: sends this
+            // batch's tombstones and upserts and bounds staged memory.
+            stores.flush_vector_backend().await?;
         }
 
         // Build the HNSW index once, after every batch has been inserted.
@@ -1244,6 +1256,7 @@ impl IndexManager {
             })
             .await
             .map_err(|e| anyhow::anyhow!("build_index task panicked: {}", e))??;
+            stores.flush_vector_backend().await?;
         }
 
         info!(
@@ -1486,6 +1499,9 @@ impl IndexManager {
             let mut vstore = stores.vector_store.write().await;
             vstore.clear()?;
         }
+        // A remote wipe is staged in the ledger; send it before the long
+        // embedding phase so it cannot sit behind minutes of vector work.
+        stores.flush_vector_backend().await?;
 
         // ── Step 2: Clear full-text search store (Tantivy index) ──
         {

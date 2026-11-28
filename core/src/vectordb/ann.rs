@@ -113,6 +113,16 @@ pub trait AnnBackend: Send + Sync {
     fn flush(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Rows the remote catalogue currently reports for this backend's
+    /// namespace and generation, for the dry-run sync report.
+    ///
+    /// `None` means "this backend has no remote catalogue" (the local arroy
+    /// index). A remote backend returns an error when the query fails, so the
+    /// report can distinguish "zero rows" from "unreachable".
+    fn remote_row_count(&self) -> Result<Option<usize>> {
+        Ok(None)
+    }
 }
 
 /// Local arroy implementation: the only backend available today.

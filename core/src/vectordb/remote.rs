@@ -55,6 +55,13 @@ const PATH_SEARCH: &str = "milvus/v2/vectordb/entities/search";
 const PATH_GET: &str = "milvus/v2/vectordb/entities/get";
 const PATH_QUERY: &str = "milvus/v2/vectordb/entities/query";
 
+/// Canonical remote object id: namespace, generation, embedding fingerprint
+/// and chunk id. The durable sync ledger derives its keys from the same
+/// function, so a ledger entry can never describe a row under another id.
+pub(crate) fn chunk_uid(namespace: &str, generation: u64, model_fp: &str, id: u32) -> String {
+    format!("{namespace}:{generation}:{model_fp}:{id}")
+}
+
 /// Static configuration of one remote index. Everything here is non-secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteAnnSettings {
@@ -185,9 +192,11 @@ impl RemoteAnn {
 
     /// Identifier shared by the local chunk id and the remote row.
     pub fn chunk_uid(&self, id: u32) -> String {
-        format!(
-            "{}:{}:{}:{}",
-            self.settings.namespace, self.settings.generation, self.settings.model_fp, id
+        chunk_uid(
+            &self.settings.namespace,
+            self.settings.generation,
+            &self.settings.model_fp,
+            id,
         )
     }
 
@@ -204,6 +213,15 @@ impl RemoteAnn {
 
     fn set_state(&self, state: AnnState) {
         self.state.store(state.encode(), Ordering::Release);
+    }
+
+    /// Force the unavailable state without any I/O.
+    ///
+    /// A read-only store open uses this when the durable ledger still holds
+    /// unsynchronised work it cannot flush: serving the previous remote state
+    /// would silently answer from a stale index.
+    pub(crate) fn mark_unavailable(&self) {
+        self.set_state(AnnState::Unavailable);
     }
 
     /// A new mutation invalidates a ready graph; an outage stays visible until
@@ -289,12 +307,16 @@ impl RemoteAnn {
 
     fn tombstone_batch(&self, uids: &[String]) -> Result<()> {
         let rows = self.fetch_rows(uids)?;
+        let updated_at = crate::vectordb::sync::now_epoch_seconds();
         let mut tombstones = Vec::new();
         for mut row in rows {
             if !self.owns_row(&row) || Self::is_tombstone(&row) {
                 continue;
             }
             row["deleted"] = Value::Bool(true);
+            // The deletion is itself a change: bump the row's timestamp so a
+            // reader can tell a freshly tombstoned row from its last write.
+            row["updated_at"] = Value::from(updated_at);
             tombstones.push(row);
         }
         if tombstones.is_empty() {
@@ -601,6 +623,35 @@ impl AnnBackend for RemoteAnn {
     fn flush(&self) -> Result<()> {
         let _guard = self.flush_guard.lock().unwrap_or_else(|p| p.into_inner());
         self.flush_locked()
+    }
+
+    fn remote_row_count(&self) -> Result<Option<usize>> {
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        let mut total = 0usize;
+        loop {
+            if pages >= CLEAR_MAX_PAGES {
+                bail!("Remote ANN row count exceeded the page bound; aborting");
+            }
+            pages += 1;
+            let body = json!({
+                "collectionName": self.settings.collection,
+                "filter": self.filter(),
+                "outputFields": ["chunk_uid"],
+                "limit": CLEAR_PAGE_LIMIT,
+                "offset": offset,
+            });
+            let value = self
+                .post(PostRequest::idempotent(PATH_QUERY, body))
+                .map_err(unavailable)?;
+            let rows = rows_of(&value)?;
+            total += rows.len();
+            if rows.len() < CLEAR_PAGE_LIMIT {
+                break;
+            }
+            offset += rows.len();
+        }
+        Ok(Some(total))
     }
 }
 

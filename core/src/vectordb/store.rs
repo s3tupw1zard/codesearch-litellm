@@ -3,9 +3,14 @@ use crate::embed::EmbeddedChunk;
 use crate::info_print;
 use crate::vectordb::ann::{AnnBackend, AnnState, LocalAnn, ANN_UNAVAILABLE_MSG};
 use crate::vectordb::config::{
-    active_config as active_vector_config, BackendKind, VectorBackendConfig, VectorBackendError,
+    active_config as active_vector_config, BackendKind, VectorBackendConfig,
 };
 use crate::vectordb::identity::{self, BackendIdentity};
+use crate::vectordb::remote::{
+    chunk_uid, ChunkMetadataProvider, RemoteAnn, RemoteAnnSettings, RemoteChunkMetadata,
+};
+use crate::vectordb::sync::{self, SyncEntry, SyncLedger, SyncReport};
+use crate::vectordb::transport::{LiteLlmTransport, VectorTransport};
 use anyhow::{anyhow, Result};
 
 /// Current database schema version.
@@ -377,6 +382,77 @@ impl ChunkMetadata {
     }
 }
 
+/// Everything one remote (LiteLLM → Milvus) backend needs except the
+/// generation, which changes on every `clear()`. The store keeps it so it can
+/// rebuild its backend for the new generation and build transient backends for
+/// ledger `Clear` entries that belong to an older generation.
+struct RemoteFactory {
+    transport: Arc<dyn VectorTransport>,
+    provider: Arc<dyn ChunkMetadataProvider>,
+    collection: String,
+    namespace: String,
+    model_fp: String,
+    dimensions: usize,
+    batch_size: usize,
+}
+
+impl RemoteFactory {
+    fn build(&self, generation: u64) -> Result<RemoteAnn> {
+        self.build_with(generation, &self.namespace, &self.model_fp)
+    }
+
+    /// Build a backend for another namespace/fingerprint pair. Ledger `Clear`
+    /// entries describe the generation they wiped, which after a `clear()` is
+    /// no longer the store's current one.
+    fn build_with(&self, generation: u64, namespace: &str, model_fp: &str) -> Result<RemoteAnn> {
+        RemoteAnn::new(
+            Arc::clone(&self.transport),
+            RemoteAnnSettings {
+                collection: self.collection.clone(),
+                namespace: namespace.to_owned(),
+                generation,
+                model_fp: model_fp.to_owned(),
+                dimensions: self.dimensions,
+                batch_size: self.batch_size,
+            },
+            Arc::clone(&self.provider),
+        )
+    }
+}
+
+/// Project the local catalogue into the remote chunk metadata contract.
+///
+/// Reads run in their own short-lived read transaction, so the provider can be
+/// called from a flush that holds no store write guard. A metadata read failure
+/// degrades to the empty scalars the schema requires (`None`), never to a
+/// dropped chunk: the row is still upserted with its id, vector and hash.
+fn remote_provider(
+    env: Arc<TrackedEnv>,
+    chunks: Database<'static, U32<BigEndian>, SerdeBincode<ChunkMetadata>>,
+    ledger: Option<sync::SyncDatabase>,
+    namespace: &str,
+    generation: u64,
+    model_fp: &str,
+    project_id: &str,
+) -> Arc<dyn ChunkMetadataProvider> {
+    let namespace = namespace.to_owned();
+    let model_fp = model_fp.to_owned();
+    let project_id = project_id.to_owned();
+    Arc::new(move |id: u32| -> Option<RemoteChunkMetadata> {
+        let rtxn = env.read_txn().ok()?;
+        let meta = chunks.get(&rtxn, &id).ok()??;
+        // A ledger entry already carries the operation's timestamp; reusing it
+        // keeps an upsert byte-identical across a crash replay.
+        let key = chunk_uid(&namespace, generation, &model_fp, id);
+        let updated_at = match ledger.and_then(|db| db.get(&rtxn, &key).ok().flatten()) {
+            Some(SyncEntry::Upsert { updated_at, .. })
+            | Some(SyncEntry::Tombstone { updated_at, .. }) => updated_at,
+            _ => sync::now_epoch_seconds(),
+        };
+        Some(sync::remote_metadata(&meta, &project_id, updated_at))
+    })
+}
+
 /// Vector database using arroy + heed (LMDB)
 ///
 /// Single-file database with:
@@ -411,6 +487,17 @@ pub struct VectorStore {
     /// Remote object ids are derived from namespace + generation + embedding
     /// fingerprint + chunk id, so a rebuild must never reuse an old generation.
     index_generation: u64,
+    /// Which ANN backend this store uses (`Local` unless configured).
+    backend: BackendKind,
+    /// Namespace recorded in the backend identity and every remote row.
+    backend_namespace: String,
+    /// Durable remote-work ledger (`None` for the local backend).
+    sync: Option<SyncLedger>,
+    /// Rebuildable remote backend; `None` for the local backend.
+    remote: Option<Arc<RemoteFactory>>,
+    /// Serialises remote flushes so two callers never drain the same staging
+    /// queue concurrently.
+    flush_guard: std::sync::Mutex<()>,
     pub map_size_mb: usize,
 }
 
@@ -465,13 +552,28 @@ impl VectorStore {
 
     /// Create or open a vector store with an explicit backend configuration.
     ///
-    /// The configuration is validated first. A non-local backend that is not
-    /// implemented yet (LiteLLM) fails here, before any path or file is
-    /// touched — it must never silently fall back to the local arroy index.
+    /// The configuration is validated first; an invalid configuration fails
+    /// before any path or file is touched. A complete LiteLLM/Milvus
+    /// configuration builds the remote backend, a local configuration keeps the
+    /// local arroy index unchanged, and there is never a silent fallback.
     pub fn new_with_config(
         db_path: &Path,
         dimensions: usize,
         config: &VectorBackendConfig,
+    ) -> Result<Self> {
+        Self::new_with_config_and_transport(db_path, dimensions, config, None)
+    }
+
+    /// [`Self::new_with_config`] with an injectable transport.
+    ///
+    /// Production passes `None` and the backend builds its own LiteLLM
+    /// transport. Tests pass a [`crate::vectordb::transport::MockTransport`] so
+    /// no socket is ever opened.
+    pub(crate) fn new_with_config_and_transport(
+        db_path: &Path,
+        dimensions: usize,
+        config: &VectorBackendConfig,
+        transport: Option<Arc<dyn VectorTransport>>,
     ) -> Result<Self> {
         let backend = prepare_backend(config)?;
         info_print!("📦 Opening vector database at: {}", db_path.display());
@@ -488,9 +590,13 @@ impl VectorStore {
 
         // Record or validate the backend identity before any vector state is
         // read. A store built by another backend, model, dimensions or
-        // namespace is an explicit rebuild error, never a silent reuse.
-        let identity = BackendIdentity::new(backend, dimensions, &config.vector_namespace);
+        // namespace is an explicit rebuild error, never a silent reuse. The
+        // local namespace stays byte-identical; the remote one additionally
+        // names the project (see `sync::effective_namespace`).
+        let namespace = sync::effective_namespace(backend, config, db_path)?;
+        let identity = BackendIdentity::new(backend, dimensions, &namespace);
         let index_generation = identity::load_and_validate(db_path, &identity, true)?;
+        let model_fp = identity.embedding_fingerprint.clone();
 
         // Open LMDB environment
         // Read persisted map_size from metadata.json if available, so that
@@ -524,6 +630,13 @@ impl VectorStore {
         let chunks: Database<'static, U32<BigEndian>, SerdeBincode<ChunkMetadata>> =
             create_named_db(&env, "chunks")?;
         let id_hwm_db: Database<'static, Str, SerdeBincode<u32>> = create_named_db(&env, "meta")?;
+        // The sync ledger exists only for the remote backend: a local index
+        // keeps its historical on-disk shape byte-for-byte.
+        let sync_db: Option<sync::SyncDatabase> = if backend == BackendKind::Litellm {
+            Some(create_named_db(&env, sync::SYNC_DB_NAME)?)
+        } else {
+            None
+        };
         let wtxn = env.write_txn()?;
 
         // Get the next ID from the maximum existing key + 1 and the persisted
@@ -556,14 +669,61 @@ impl VectorStore {
 
         info_print!("✅ Database opened (next_id: {})", next_id);
 
-        let ann: Box<dyn AnnBackend> = Box::new(LocalAnn::new(
-            Arc::clone(&env),
-            vectors,
-            dimensions,
-            indexed,
-        ));
+        let (ann, sync, remote): (
+            Box<dyn AnnBackend>,
+            Option<SyncLedger>,
+            Option<Arc<RemoteFactory>>,
+        ) = match backend {
+            BackendKind::Local => (
+                Box::new(LocalAnn::new(
+                    Arc::clone(&env),
+                    vectors,
+                    dimensions,
+                    indexed,
+                )),
+                None,
+                None,
+            ),
+            BackendKind::Litellm => {
+                let sync_db =
+                    sync_db.expect("the sync ledger database is created for the remote backend");
+                let transport: Arc<dyn VectorTransport> = match transport {
+                    Some(transport) => transport,
+                    None => Arc::new(LiteLlmTransport::from_config(config)?),
+                };
+                let collection = config
+                    .vector_store
+                    .clone()
+                    .ok_or_else(|| anyhow!("The litellm vector backend requires --vector-store"))?;
+                let project_id = sync::project_key(db_path)?;
+                let provider = remote_provider(
+                    Arc::clone(&env),
+                    chunks,
+                    Some(sync_db),
+                    &namespace,
+                    index_generation,
+                    &model_fp,
+                    &project_id,
+                );
+                let factory = Arc::new(RemoteFactory {
+                    transport,
+                    provider,
+                    collection,
+                    namespace: namespace.clone(),
+                    model_fp,
+                    dimensions,
+                    batch_size: config.vector_batch_size,
+                });
+                let ann = factory.build(index_generation)?;
+                (
+                    Box::new(ann),
+                    Some(SyncLedger::new(sync_db, true)),
+                    Some(factory),
+                )
+            }
+        };
 
-        Ok(Self {
+        let store = Self {
             env,
             vectors,
             chunks,
@@ -572,8 +732,27 @@ impl VectorStore {
             dimensions,
             ann,
             index_generation,
+            backend,
+            backend_namespace: namespace,
+            sync,
+            remote,
+            flush_guard: std::sync::Mutex::new(()),
             map_size_mb,
-        })
+        };
+
+        // Resume any work a previous process committed locally but could not
+        // confirm remotely. An outage never blocks the open: the ledger keeps
+        // the marks and the backend reports `Unavailable` until a retry works.
+        if store.remote.is_some() {
+            if let Err(error) = store.resume_remote() {
+                warn!(
+                    "Remote vector synchronisation is pending for {}: {error:#}",
+                    db_path.display()
+                );
+            }
+        }
+
+        Ok(store)
     }
 
     /// Open a vector store in read-only mode (for searches while another process writes)
@@ -586,11 +765,22 @@ impl VectorStore {
     }
 
     /// Read-only open with an explicit backend configuration. See
-    /// [`Self::new_with_config`] for the non-local rejection rule.
+    /// [`Self::new_with_config`] for the validation rule.
     pub fn open_readonly_with_config(
         db_path: &Path,
         dimensions: usize,
         config: &VectorBackendConfig,
+    ) -> Result<Self> {
+        Self::open_readonly_with_config_and_transport(db_path, dimensions, config, None)
+    }
+
+    /// [`Self::open_readonly_with_config`] with an injectable transport for
+    /// tests (no socket is ever opened).
+    pub(crate) fn open_readonly_with_config_and_transport(
+        db_path: &Path,
+        dimensions: usize,
+        config: &VectorBackendConfig,
+        transport: Option<Arc<dyn VectorTransport>>,
     ) -> Result<Self> {
         let backend = prepare_backend(config)?;
         tracing::debug!(
@@ -609,9 +799,12 @@ impl VectorStore {
         ensure_schema_version(db_path)?;
 
         // Validate identity without writing: a legacy index stays untouched on
-        // a read-only open.
-        let identity = BackendIdentity::new(backend, dimensions, &config.vector_namespace);
+        // a read-only open. The namespace matches the writable open exactly so
+        // the two agree on the backend identity.
+        let namespace = sync::effective_namespace(backend, config, db_path)?;
+        let identity = BackendIdentity::new(backend, dimensions, &namespace);
         let index_generation = identity::load_and_validate(db_path, &identity, false)?;
+        let model_fp = identity.embedding_fingerprint.clone();
 
         // Open LMDB environment in read-only mode
         // Use same map-size resolution as new() for consistency
@@ -656,6 +849,13 @@ impl VectorStore {
         // informational here anyway.
         let id_hwm_db: Option<Database<'static, Str, SerdeBincode<u32>>> =
             open_named_db(&env, "meta")?;
+        // The ledger may be absent on a remote index created before remote sync
+        // was wired; that is treated as "nothing pending".
+        let sync_db: Option<sync::SyncDatabase> = if backend == BackendKind::Litellm {
+            open_named_db(&env, sync::SYNC_DB_NAME)?
+        } else {
+            None
+        };
 
         let rtxn = env.read_txn()?;
 
@@ -698,12 +898,78 @@ impl VectorStore {
             indexed
         );
 
-        let ann: Box<dyn AnnBackend> = Box::new(LocalAnn::new(
-            Arc::clone(&env),
-            vectors,
-            dimensions,
-            indexed,
-        ));
+        let (ann, sync, remote): (
+            Box<dyn AnnBackend>,
+            Option<SyncLedger>,
+            Option<Arc<RemoteFactory>>,
+        ) = match backend {
+            BackendKind::Local => (
+                Box::new(LocalAnn::new(
+                    Arc::clone(&env),
+                    vectors,
+                    dimensions,
+                    indexed,
+                )),
+                None,
+                None,
+            ),
+            BackendKind::Litellm => {
+                let transport: Arc<dyn VectorTransport> = match transport {
+                    Some(transport) => transport,
+                    None => Arc::new(LiteLlmTransport::from_config(config)?),
+                };
+                let collection = config
+                    .vector_store
+                    .clone()
+                    .ok_or_else(|| anyhow!("The litellm vector backend requires --vector-store"))?;
+                // A reader cannot flush: unsynchronised work means the remote
+                // catalogue is behind the local one, so answering from it would
+                // silently serve a stale index. Report the backend unavailable
+                // instead; the lexical/symbol paths do not go through it.
+                let pending = match &sync_db {
+                    Some(db) => {
+                        let ledger = SyncLedger::new(*db, false);
+                        let rtxn = env.read_txn()?;
+                        let empty = ledger.is_empty(&rtxn)?;
+                        drop(rtxn);
+                        !empty
+                    }
+                    None => false,
+                };
+                let project_id = sync::project_key(db_path)?;
+                let provider = remote_provider(
+                    Arc::clone(&env),
+                    chunks,
+                    sync_db,
+                    &namespace,
+                    index_generation,
+                    &model_fp,
+                    &project_id,
+                );
+                let factory = Arc::new(RemoteFactory {
+                    transport,
+                    provider,
+                    collection,
+                    namespace: namespace.clone(),
+                    model_fp,
+                    dimensions,
+                    batch_size: config.vector_batch_size,
+                });
+                let ann = factory.build(index_generation)?;
+                if pending {
+                    ann.mark_unavailable();
+                } else if next_id > 0 {
+                    // Empty queue = every row was confirmed. `build()` then
+                    // performs no request; it only marks the backend ready.
+                    ann.build()?;
+                }
+                (
+                    Box::new(ann),
+                    sync_db.map(|db| SyncLedger::new(db, false)),
+                    Some(factory),
+                )
+            }
+        };
 
         Ok(Self {
             env,
@@ -714,6 +980,11 @@ impl VectorStore {
             dimensions,
             ann,
             index_generation,
+            backend,
+            backend_namespace: namespace,
+            sync,
+            remote,
+            flush_guard: std::sync::Mutex::new(()),
             map_size_mb,
         })
     }
@@ -849,7 +1120,15 @@ impl VectorStore {
     }
 
     /// Implementation of build_index without retry logic
+    ///
+    /// A remote backend must not touch the network here: `build_index` is
+    /// called under the store write guard, and the remote `AnnBackend::build()`
+    /// flushes. Staging already moved the state to `Building`; the graph is the
+    /// remote service's, and [`Self::flush_backend`] does the I/O afterwards.
     fn build_index_impl(&mut self) -> Result<()> {
+        if self.remote.is_some() {
+            return Ok(());
+        }
         self.ann.build()
     }
     pub fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResult>> {
@@ -1140,6 +1419,18 @@ impl VectorStore {
         drop(rtxn);
 
         let mut wtxn = self.env.write_txn()?;
+        // A removal is a tombstone request, journaled in the same transaction
+        // that removes the local metadata: the remote is never asked to delete
+        // (there is no delete endpoint), only to re-upsert the row with
+        // `deleted = true`.
+        if let Some(ledger) = &self.sync {
+            let model_fp = self.model_fp();
+            let updated_at = sync::now_epoch_seconds();
+            for &id in chunk_ids {
+                let uid = chunk_uid(&self.backend_namespace, self.index_generation, model_fp, id);
+                ledger.put_tombstone(&mut wtxn, &uid, id, updated_at)?;
+            }
+        }
         for &id in chunk_ids {
             self.chunks.delete(&mut wtxn, &id)?;
         }
@@ -1151,6 +1442,22 @@ impl VectorStore {
                 let mut wtxn = self.env.write_txn()?;
                 for (id, meta) in &saved {
                     self.chunks.put(&mut wtxn, id, meta)?;
+                }
+                // A remote backend only stages deletes and cannot fail here,
+                // so this branch is unreachable for a storing remote backend;
+                // keeping the tombstones would delete chunks whose metadata
+                // was just restored.
+                if let Some(ledger) = &self.sync {
+                    let model_fp = self.model_fp().to_owned();
+                    for &id in chunk_ids {
+                        let uid = chunk_uid(
+                            &self.backend_namespace,
+                            self.index_generation,
+                            &model_fp,
+                            id,
+                        );
+                        ledger.remove_uid(&mut wtxn, &uid)?;
+                    }
                 }
                 wtxn.commit()?;
                 Err(e)
@@ -1283,6 +1590,31 @@ impl VectorStore {
             let last = *ids.last().expect("non-empty insert");
             db.put(&mut wtxn, META_KEY_ID_HWM, &last)?;
         }
+        // Durable remote-work ledger: the same transaction that publishes chunk
+        // metadata also records exactly what the remote must receive, so a
+        // crash before the network flush is replayed on the next open. The
+        // vector is journaled because a remote-only row cannot be re-derived
+        // locally without re-embedding.
+        if let Some(ledger) = &self.sync {
+            let model_fp = self.model_fp();
+            let updated_at = sync::now_epoch_seconds();
+            for (id, chunk) in ids.iter().zip(chunks) {
+                let uid = chunk_uid(
+                    &self.backend_namespace,
+                    self.index_generation,
+                    model_fp,
+                    *id,
+                );
+                ledger.put_upsert(
+                    &mut wtxn,
+                    &uid,
+                    *id,
+                    chunk.embedding.clone(),
+                    chunk.chunk.hash.clone(),
+                    updated_at,
+                )?;
+            }
+        }
         wtxn.commit()?;
         self.next_id = start_id + chunks.len() as u32;
 
@@ -1309,6 +1641,21 @@ impl VectorStore {
         let mut wtxn = self.env.write_txn()?;
         for id in ids {
             self.chunks.delete(&mut wtxn, id)?;
+        }
+        // The rows never reached the remote with certainty: drop their ledger
+        // upserts too, or a later replay would publish chunks the local
+        // catalogue no longer has.
+        if let Some(ledger) = &self.sync {
+            let model_fp = self.model_fp().to_owned();
+            for id in ids {
+                let uid = chunk_uid(
+                    &self.backend_namespace,
+                    self.index_generation,
+                    &model_fp,
+                    *id,
+                );
+                ledger.remove_uid(&mut wtxn, &uid)?;
+            }
         }
         if let Some(db) = &self.id_hwm_db {
             match previous_hwm {
@@ -1385,6 +1732,7 @@ impl VectorStore {
     pub fn clear(&mut self) -> Result<()> {
         info_print!("🗑️  Clearing database...");
 
+        let remote = self.remote.clone();
         let mut wtxn = self.env.write_txn()?;
 
         // Clear the chunk catalogue and its id high-water mark; the derived
@@ -1399,14 +1747,35 @@ impl VectorStore {
             db.delete(&mut wtxn, META_KEY_ID_HWM)?;
         }
 
+        // Remote: replace every pending mark with a single durable Clear for
+        // the generation being wiped. The tombstone pass needs the network, so
+        // it runs in `flush_backend`, not here under the write guard.
+        if let (Some(ledger), Some(factory)) = (&self.sync, &remote) {
+            ledger.clear_all(&mut wtxn)?;
+            ledger.put_clear_for(
+                &mut wtxn,
+                &self.backend_namespace,
+                &factory.model_fp,
+                self.index_generation,
+            )?;
+        }
+
         wtxn.commit()?;
-        self.ann.clear()?;
+        if remote.is_none() {
+            self.ann.clear()?;
+        }
 
         self.next_id = 0;
         // Remote object ids are derived from the generation, so it must never
         // be reused across a wipe. Persist the bump only after both stores
         // succeeded, and keep it monotonic even on legacy indexes (missing = 0).
         self.index_generation = identity::bump_generation(self.env.path())?;
+        if let Some(factory) = remote {
+            // The current backend still holds the wiped generation in its
+            // object ids. Rows of the next generation start empty, and the
+            // ledger Clear entry tombstones the old ones on the next flush.
+            self.ann = Box::new(factory.build(self.index_generation)?);
+        }
 
         info_print!("✅ Database cleared");
         Ok(())
@@ -1544,16 +1913,225 @@ impl VectorStore {
 
     /// Mutations staged by the backend that still need a network flush.
     /// Zero for the local backend.
-    #[allow(dead_code)] // Used by the remote backend strand
     pub fn pending_backend_changes(&self) -> usize {
         self.ann.pending()
     }
 
-    /// Apply staged backend mutations. Callers must hold no store write guard
-    /// when calling this (remote backends perform their I/O here).
-    #[allow(dead_code)] // Used by the remote backend strand
+    /// Flush every staged remote mutation, in commit order.
+    ///
+    /// Callers must hold no store write guard (the local backend's flush is a
+    /// no-op, so calling this unconditionally is safe). The ledger is durable:
+    /// a failure requeues the unapplied work inside the backend and leaves
+    /// every ledger mark in place, so the next open or flush retries exactly
+    /// what the remote never confirmed.
     pub fn flush_backend(&self) -> Result<()> {
-        self.ann.flush()
+        if self.remote.is_none() {
+            return Ok(());
+        }
+        let _guard = self
+            .flush_guard
+            .lock()
+            .map_err(|_| anyhow!("remote flush lock poisoned"))?;
+        let ledger = self
+            .sync
+            .as_ref()
+            .ok_or_else(|| anyhow!("remote backend without a sync ledger"))?;
+
+        // Wiped generations first: their rows must be tombstoned before the
+        // new generation writes anything, and each carries the identity it was
+        // created under (which `clear()` has since replaced).
+        let entries = {
+            let rtxn = self.env.read_txn()?;
+            let entries = ledger.entries(&rtxn)?;
+            drop(rtxn);
+            entries
+        };
+        let mut clears = Vec::new();
+        let mut current = 0usize;
+        for (key, entry) in &entries {
+            match entry {
+                SyncEntry::Clear {
+                    namespace,
+                    model_fp,
+                    generation,
+                } => clears.push((
+                    key.clone(),
+                    namespace.clone(),
+                    model_fp.clone(),
+                    *generation,
+                )),
+                _ => current += 1,
+            }
+        }
+
+        let factory = self
+            .remote
+            .as_ref()
+            .expect("remote factory exists for the remote backend");
+        for (key, namespace, model_fp, generation) in clears {
+            let transient = factory.build_with(generation, &namespace, &model_fp)?;
+            transient.clear()?;
+            transient.flush()?;
+            let mut wtxn = self.env.write_txn()?;
+            ledger.delete_key(&mut wtxn, &key)?;
+            wtxn.commit()?;
+        }
+
+        if current > 0 && self.ann.pending() == 0 {
+            // Marks without staged work: the process that wrote them died (or
+            // its LMDB commit landed) before `add`/`delete` could stage them.
+            // Replay from the ledger so a flush can never confirm work that was
+            // never sent.
+            self.stage_current_entries(&entries)?;
+        }
+
+        if current > 0 || self.ann.pending() > 0 {
+            self.ann.flush()?;
+        }
+
+        // Only a confirmed flush clears the marks. Reaching this point means
+        // every upsert, tombstone and clear above returned success.
+        let mut wtxn = self.env.write_txn()?;
+        ledger.clear_all(&mut wtxn)?;
+        wtxn.commit()?;
+        Ok(())
+    }
+
+    /// Replay the durable ledger after a reopen.
+    ///
+    /// Stages the current generation's entries on the freshly built backend and
+    /// flushes once. An outage is not an open failure: the ledger keeps the
+    /// work and the backend stays `Unavailable`, which is an error the caller
+    /// can distinguish from "nothing indexed".
+    fn resume_remote(&self) -> Result<()> {
+        if self.remote.is_none() {
+            return Ok(());
+        }
+        let ledger = self
+            .sync
+            .as_ref()
+            .ok_or_else(|| anyhow!("remote backend without a sync ledger"))?;
+        let entries = {
+            let rtxn = self.env.read_txn()?;
+            let entries = ledger.entries(&rtxn)?;
+            drop(rtxn);
+            entries
+        };
+
+        self.stage_current_entries(&entries)?;
+
+        if entries.is_empty() {
+            if self.next_id > 0 {
+                // Empty queue: `build()` performs no request, it only declares
+                // the backend ready.
+                self.ann.build()?;
+            }
+            return Ok(());
+        }
+        self.flush_backend()
+    }
+
+    /// Stage the ledger entries that belong to the backend's current identity.
+    ///
+    /// An entry written for another namespace, generation or fingerprint is
+    /// never staged here: it belongs to a `Clear` (a wiped generation) or is
+    /// stale, and must not be applied to the current generation.
+    fn stage_current_entries(&self, entries: &[(String, SyncEntry)]) -> Result<()> {
+        for (key, entry) in entries {
+            match entry {
+                SyncEntry::Upsert {
+                    chunk_id,
+                    embedding,
+                    ..
+                } => {
+                    // A ledger row is only ever replayed under the identity it
+                    // was written for; anything else belongs to a clear.
+                    if *key
+                        == chunk_uid(
+                            &self.backend_namespace,
+                            self.index_generation,
+                            self.model_fp(),
+                            *chunk_id,
+                        )
+                    {
+                        self.ann.add(&[(*chunk_id, embedding.clone())])?;
+                    }
+                }
+                SyncEntry::Tombstone { chunk_id, .. } => {
+                    if *key
+                        == chunk_uid(
+                            &self.backend_namespace,
+                            self.index_generation,
+                            self.model_fp(),
+                            *chunk_id,
+                        )
+                    {
+                        self.ann.delete(&[*chunk_id])?;
+                    }
+                }
+                SyncEntry::Clear { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only snapshot of local, ledger and remote row counts.
+    ///
+    /// Never writes and never creates or deletes a collection; the remote side
+    /// is only counted. A remote query failure is reported in the snapshot
+    /// instead of failing the whole report, so an outage is visible without
+    /// hiding the local numbers.
+    pub fn sync_report(&self) -> Result<SyncReport> {
+        let (local_chunks, ledger_upserts, ledger_tombstones, ledger_clears) = {
+            let rtxn = self.env.read_txn()?;
+            let local = self.chunks.len(&rtxn)? as usize;
+            let counts = match &self.sync {
+                Some(ledger) => ledger.counts(&rtxn)?,
+                None => (0, 0, 0),
+            };
+            drop(rtxn);
+            (local, counts.0, counts.1, counts.2)
+        };
+
+        let (remote_rows, remote_error) = if self.remote.is_some() {
+            match self.ann.remote_row_count() {
+                Ok(rows) => (rows, None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(SyncReport {
+            backend: self.backend.as_str().to_owned(),
+            namespace: self.backend_namespace.clone(),
+            generation: self.index_generation,
+            local_chunks,
+            ledger_upserts,
+            ledger_tombstones,
+            ledger_clears,
+            remote_rows,
+            remote_error,
+        })
+    }
+
+    /// Backend configured for this store.
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend
+    }
+
+    /// Namespace recorded in the backend identity (includes the project key for
+    /// the remote backend, so a worktree and its main checkout never share one).
+    pub fn backend_namespace(&self) -> &str {
+        &self.backend_namespace
+    }
+
+    /// Embedding fingerprint the remote object ids were derived from.
+    fn model_fp(&self) -> &str {
+        self.remote
+            .as_ref()
+            .map(|factory| factory.model_fp.as_str())
+            .unwrap_or("")
     }
 
     /// Swap the ANN backend (tests only: proves the seam with an in-memory
@@ -1566,17 +2144,12 @@ impl VectorStore {
 
 /// Validate the backend configuration and return the backend kind.
 ///
-/// A backend that is configured but not implemented yet fails here, before the
-/// store touches the filesystem — never a silent fallback to `local`.
+/// Validation runs before the store touches the filesystem, so a misconfigured
+/// remote backend fails with a configuration error — never a silent fallback to
+/// `local`, and never a half-created database.
 fn prepare_backend(config: &VectorBackendConfig) -> Result<BackendKind> {
     config.validate()?;
-    let backend = config.backend();
-    if backend != BackendKind::Local {
-        return Err(anyhow::Error::new(VectorBackendError::NotImplemented {
-            backend: backend.as_str(),
-        }));
-    }
-    Ok(backend)
+    Ok(config.backend())
 }
 
 /// Search result with metadata
@@ -2383,12 +2956,13 @@ mod tests {
     }
 
     #[test]
-    fn a_non_local_backend_fails_before_touching_the_filesystem() {
+    fn an_invalid_litellm_config_fails_before_touching_the_filesystem() {
         let temp_dir = tempdir().unwrap();
-        let db_path = temp_dir.path().join("remote.db");
+        let db_path = temp_dir.path().join("remote-invalid.db");
+        // Missing `vector_base_url`: validation must reject the configuration
+        // before the store creates anything.
         let config = VectorBackendConfig {
             vector_backend: "litellm".into(),
-            vector_base_url: Some("https://litellm.example.com".into()),
             vector_api_key_env: Some("LITELLM_API_KEY".into()),
             vector_store: Some("codesearch".into()),
             vector_provider: Some("milvus".into()),
@@ -2396,21 +2970,57 @@ mod tests {
         };
 
         let err = match VectorStore::new_with_config(&db_path, 4, &config) {
-            Ok(_) => panic!("litellm must not silently fall back to local"),
+            Ok(_) => panic!("an incomplete litellm config must not open"),
             Err(e) => e,
         };
-        let structured = err
-            .downcast_ref::<VectorBackendError>()
-            .expect("structured NotImplemented error");
-        assert!(matches!(
-            structured,
-            VectorBackendError::NotImplemented { backend: "litellm" }
-        ));
-        assert!(format!("{err:#}").contains("not implemented yet"));
+        assert!(
+            format!("{err:#}").contains("--vector-base-url"),
+            "expected a configuration error, got: {err:#}"
+        );
         assert!(
             !db_path.exists(),
-            "the store must not create a local database for a remote backend"
+            "the store must not create a local database for a rejected backend"
         );
+    }
+
+    #[test]
+    fn a_valid_litellm_config_opens_offline_and_records_its_identity() {
+        use crate::vectordb::transport::MockTransport;
+
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("remote-open.db");
+        let config = VectorBackendConfig {
+            vector_backend: "litellm".into(),
+            vector_base_url: Some("https://litellm.example.com".into()),
+            vector_api_key_env: Some("LITELLM_API_KEY".into()),
+            vector_store: Some("codesearch_chunks".into()),
+            vector_provider: Some("milvus".into()),
+            ..VectorBackendConfig::default()
+        };
+        let transport = Arc::new(MockTransport::new());
+
+        let store = VectorStore::new_with_config_and_transport(
+            &db_path,
+            4,
+            &config,
+            Some(transport.clone()),
+        )
+        .expect("a fresh remote store opens without contacting the network");
+
+        assert!(transport.requests().is_empty(), "opening must not call out");
+        assert_eq!(store.backend_kind(), crate::vectordb::BackendKind::Litellm);
+        assert!(
+            store.backend_namespace().starts_with("default@"),
+            "the namespace must carry the project key: {}",
+            store.backend_namespace()
+        );
+        assert_eq!(store.backend_state(), AnnState::NotBuilt);
+        assert_eq!(
+            read_metadata(&db_path)["vector_backend"],
+            "litellm",
+            "the identity records the backend so a local open can reject it"
+        );
+        assert_eq!(store.sync_report().unwrap().local_chunks, 0);
     }
 
     // ── Mock backend through the store seam ──────────────────────────────
@@ -2494,4 +3104,7 @@ mod tests {
             "metadata.json must not carry credential references either: {metadata}"
         );
     }
+
+    #[path = "store_sync_tests.rs"]
+    mod store_sync_tests;
 }

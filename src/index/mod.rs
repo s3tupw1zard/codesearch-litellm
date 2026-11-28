@@ -74,6 +74,43 @@ fn recorded_dimensions(db_path: &Path) -> usize {
         .unwrap_or(crate::constants::DEFAULT_EMBEDDING_DIMENSIONS)
 }
 
+/// Report remote synchronisation state of one index.
+///
+/// Dry run: the store is opened read-only, the ledger is only counted (a
+/// reader never flushes) and the remote side is queried for its row count.
+/// No collection or row is ever written, created or deleted.
+pub async fn sync_report(path: Option<PathBuf>, json: bool) -> Result<()> {
+    let project = safe_canonicalize(&path.unwrap_or_else(|| PathBuf::from(".")))?;
+    let db_path = project.join(".codesearch.db");
+    if !db_path.exists() {
+        anyhow::bail!("No index found at {}", db_path.display());
+    }
+
+    let dimensions = recorded_dimensions(&db_path);
+    let store = VectorStore::open_readonly(&db_path, dimensions)?;
+    let report = store.sync_report()?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("Backend:      {}", report.backend);
+    println!("Namespace:    {}", report.namespace);
+    println!("Generation:   {}", report.generation);
+    println!("Local chunks: {}", report.local_chunks);
+    println!(
+        "Pending:      {} upsert(s), {} tombstone(s), {} clear(s)",
+        report.ledger_upserts, report.ledger_tombstones, report.ledger_clears
+    );
+    match (&report.remote_rows, &report.remote_error) {
+        (Some(rows), _) => println!("Remote rows:  {rows}"),
+        (None, Some(error)) => println!("Remote rows:  unavailable — {error}"),
+        (None, None) => println!("Remote rows:  n/a (local backend)"),
+    }
+    Ok(())
+}
+
 /// Resolve the embedding model for an indexing run.
 ///
 /// On an existing index the model recorded in `metadata.json` wins: embedding
