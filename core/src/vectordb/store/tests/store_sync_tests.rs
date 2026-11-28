@@ -579,3 +579,61 @@ fn a_local_store_reports_no_remote_side() {
     assert_eq!(report.remote_rows, None);
     assert_eq!(report.remote_error, None);
 }
+
+#[test]
+fn an_oversized_wipe_is_best_effort_and_never_blocks_later_flushes() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("sync-oversized-clear.db");
+    let mock = Arc::new(MockTransport::new());
+    mock.push_ok(ok());
+
+    let mut store = open(&db_path, &mock);
+    store
+        .insert_chunks_with_ids(vec![drift_chunk("src/a.rs", "fn a() {}", 0)])
+        .unwrap();
+    store.flush_backend().unwrap();
+    assert_eq!(mock.requests().len(), 1);
+
+    store.clear().unwrap();
+
+    // The remote answers every page with a full page forever; the bound is
+    // lowered so the test does not script the production page count.
+    let _bound = crate::vectordb::remote::ClearPageBoundGuard::set(3);
+    for page in 0..3 {
+        let rows: Vec<Value> = (0..100)
+            .map(|index| json!({ "chunk_uid": format!("stale-{page}-{index}") }))
+            .collect();
+        mock.push_ok(json!({"code": 0, "data": rows}));
+    }
+    // Each collected batch is fetched before tombstoning; no row belongs to
+    // this backend, so nothing is re-upserted.
+    for _ in 0..3 {
+        mock.push_ok(json!({"code": 0, "data": []}));
+    }
+
+    store
+        .flush_backend()
+        .expect("an oversized wipe must not fail the flush");
+    let after_clear = mock.requests().len();
+    assert_eq!(after_clear, 7, "3 pages + 3 fetches + the first upsert");
+    assert_eq!(mock.requests()[1].path, QUERY);
+
+    // The clear mark is gone: another flush has nothing to resend.
+    store.flush_backend().unwrap();
+    assert_eq!(mock.requests().len(), after_clear);
+
+    // And the wiped generation no longer blocks new work.
+    mock.push_ok(ok());
+    store
+        .insert_chunks_with_ids(vec![drift_chunk("src/b.rs", "fn b() {}", 1)])
+        .unwrap();
+    store.flush_backend().unwrap();
+    let requests = mock.requests();
+    assert_eq!(requests.len(), after_clear + 1);
+    assert_eq!(requests.last().unwrap().path, UPSERT);
+    assert_eq!(rows_of(requests.last().unwrap()).len(), 1);
+    assert_eq!(
+        requests.last().unwrap().body["data"][0]["generation"],
+        store.index_generation()
+    );
+}

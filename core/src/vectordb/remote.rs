@@ -36,6 +36,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 /// Vector field of the externally provisioned collection. Sent as `annsField`
 /// on every search; never let the server embed.
@@ -48,6 +49,44 @@ pub const MAX_SEARCH_LIMIT: usize = 100;
 const CLEAR_PAGE_LIMIT: usize = 100;
 /// Hard bound on `clear()` pages so a broken server cannot loop forever.
 const CLEAR_MAX_PAGES: usize = 10_000;
+
+/// Test-only override of the `clear()` page bound.
+///
+/// Proving the best-effort bound path must not script ten thousand responses,
+/// so unit tests lower the bound for the duration of one guard.
+#[cfg(test)]
+static CLEAR_PAGE_BOUND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(CLEAR_MAX_PAGES);
+
+fn clear_page_bound() -> usize {
+    #[cfg(test)]
+    {
+        CLEAR_PAGE_BOUND.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        CLEAR_MAX_PAGES
+    }
+}
+
+/// Restores the production `clear()` page bound when dropped.
+#[cfg(test)]
+pub(crate) struct ClearPageBoundGuard(usize);
+
+#[cfg(test)]
+impl ClearPageBoundGuard {
+    pub(crate) fn set(pages: usize) -> Self {
+        let previous = CLEAR_PAGE_BOUND.swap(pages, Ordering::Relaxed);
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ClearPageBoundGuard {
+    fn drop(&mut self) {
+        CLEAR_PAGE_BOUND.store(self.0, Ordering::Relaxed);
+    }
+}
 
 /// LiteLLM pass-through paths, resolved against the configured base URL.
 const PATH_UPSERT: &str = "milvus/v2/vectordb/entities/upsert";
@@ -330,13 +369,24 @@ impl RemoteAnn {
     /// touched. The list is collected before the first tombstone, because
     /// tombstoning changes the filtered result set and would make offset
     /// pagination skip rows.
+    ///
+    /// A wipe is already invisible to every read (the central filter pins the
+    /// generation), so this pass is **best effort**: when the page bound or an
+    /// oversized response is hit, the rows seen so far are tombstoned, a
+    /// warning names the rows that stay for the external compaction job, and
+    /// the clear reports success. Failing here instead would keep the durable
+    /// clear mark alive and block every later flush (upserts included) behind
+    /// one oversized generation.
     fn clear_generation(&self) -> Result<()> {
+        let bound = clear_page_bound();
         let mut offset = 0usize;
         let mut pages = 0usize;
         let mut uids: Vec<String> = Vec::new();
+        let mut bounded = false;
         loop {
-            if pages >= CLEAR_MAX_PAGES {
-                bail!("Remote ANN clear exceeded the page bound; aborting");
+            if pages >= bound {
+                bounded = true;
+                break;
             }
             pages += 1;
             let body = json!({
@@ -350,18 +400,34 @@ impl RemoteAnn {
                 .post(PostRequest::idempotent(PATH_QUERY, body))
                 .map_err(unavailable)?;
             let rows = rows_of(&value)?;
+            // A server that ignores `limit` must not blow up the collected
+            // set or the request count; take one page and stop.
+            let oversized = rows.len() > CLEAR_PAGE_LIMIT;
             uids.extend(
                 rows.iter()
+                    .take(CLEAR_PAGE_LIMIT)
                     .filter_map(|row| row.get("chunk_uid").and_then(Value::as_str))
                     .map(str::to_owned),
             );
+            if oversized {
+                bounded = true;
+                break;
+            }
             if rows.len() < CLEAR_PAGE_LIMIT {
                 break;
             }
             offset += rows.len();
         }
+        let collected = uids.len();
         for batch in uids.chunks(self.settings.batch_size) {
             self.tombstone_batch(batch)?;
+        }
+        if bounded {
+            warn!(
+                "Remote ANN clear stopped after {pages} page(s) ({collected} row(s) tombstoned): \
+                 the rest of the wiped generation stays in the collection until the external \
+                 compaction job removes it"
+            );
         }
         Ok(())
     }
