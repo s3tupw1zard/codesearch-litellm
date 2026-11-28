@@ -3,6 +3,7 @@ pub mod compact;
 pub mod config;
 pub(crate) mod identity;
 pub(crate) mod store;
+pub mod transport;
 
 pub use ann::{AnnBackend, AnnState, LocalAnn};
 pub use config::{
