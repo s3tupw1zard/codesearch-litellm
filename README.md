@@ -246,6 +246,38 @@ Remote requests use bounded batches, concurrency, deadlines and retries for
 are unchanged. Oversized remote inputs are truncated at a UTF-8 boundary (not
 skipped), so every successfully indexed file remains complete in text search.
 
+### Remote vector backend (optional)
+
+The ANN vectors can also live in a Milvus collection reached through a LiteLLM
+proxy while text search, chunk text and the embedding cache stay local. This
+suits several machines or agents sharing one vector index, or a host that
+should not carry a large local index. It is off by default and needs no
+additional install: the same binary speaks to a proxy at LiteLLM 1.111.0
+through its Milvus pass-through, using a restricted virtual key scoped to one
+registered collection alias (no admin or master key, no direct database
+access).
+
+```bash
+export CODESEARCH_VECTOR_BACKEND=litellm
+export CODESEARCH_VECTOR_PROVIDER=milvus
+export CODESEARCH_VECTOR_BASE_URL=http://127.0.0.1:4000
+export CODESEARCH_VECTOR_STORE=codesearch_docs
+export CODESEARCH_VECTOR_API_KEY_ENV=CODESEARCH_VECTOR_API_KEY
+export CODESEARCH_VECTOR_API_KEY='<restricted virtual key>'
+
+codesearch index sync /path/to/project   # dry run: backend, namespace, ledger, remote rows
+codesearch index /path/to/project --force
+```
+
+Chunk text leaves the machine only when remote embeddings are also enabled; the
+remote side holds vectors and navigation metadata, and deletions are tombstones
+that an external compaction job reclaims. An outage degrades hybrid search to
+BM25 with a warning rather than failing. See
+[docs/remote-vector-backend.md](docs/remote-vector-backend.md) for every flag
+and default, the LiteLLM registration and permission model, migration and
+rollback, cost control, and the behaviour that was not live-verified (no
+deployed instance existed when it landed).
+
 In **local fastembed serve** mode the model is resolved **per repository**, from each index's own
 metadata, not from a hub-wide setting: a hub may hold indexes built with
 different models, and every query is embedded with the model of the repo it
@@ -702,6 +734,7 @@ In the `codesearch serve` TUI, mounts appear in **italic/cyan**, distinguishing 
 | `codesearch remote add\|list\|rm` | Manage federation peers (`--url`, `--api-key`, `--group`, `--into-group`, `--timeout-secs`) |
 | `codesearch remote available\|mount\|mounts\|unmount` | Inspect a peer's projects and opt-in mount them as `<peer>/<alias>` |
 | `codesearch index ... --remote <peer>` | Run `index list\|add\|rm\|reindex` against a peer's filesystem instead of local |
+| `codesearch index sync [PATH] [--json]` | Dry-run report of the remote vector backend: backend, namespace, generation, local chunks, pending upserts/tombstones/clears and remote rows. Writes nothing |
 | `codesearch hooks git install` | Install git post-checkout hook for worktree auto-indexing |
 | `codesearch hooks claude install` | Install Claude Code codesearch-first guard hooks into settings.json |
 
