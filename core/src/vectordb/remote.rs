@@ -209,6 +209,8 @@ pub struct RemoteAnn {
     state: AtomicU8,
     pending: Mutex<VecDeque<PendingOp>>,
     flush_guard: Mutex<()>,
+    /// Last failure that took the backend out of service, surfaced in status.
+    last_error: Mutex<Option<String>>,
 }
 
 impl RemoteAnn {
@@ -226,6 +228,7 @@ impl RemoteAnn {
             state: AtomicU8::new(AnnState::NotBuilt.encode()),
             pending: Mutex::new(VecDeque::new()),
             flush_guard: Mutex::new(()),
+            last_error: Mutex::new(None),
         })
     }
 
@@ -254,6 +257,20 @@ impl RemoteAnn {
         self.state.store(state.encode(), Ordering::Release);
     }
 
+    /// Record why the backend left service. Kept separate from the state flag
+    /// so a status read never has to reconstruct the cause from logs.
+    fn record_error(&self, message: String) {
+        if let Ok(mut slot) = self.last_error.lock() {
+            *slot = Some(message);
+        }
+    }
+
+    fn clear_error(&self) {
+        if let Ok(mut slot) = self.last_error.lock() {
+            *slot = None;
+        }
+    }
+
     /// Force the unavailable state without any I/O.
     ///
     /// A read-only store open uses this when the durable ledger still holds
@@ -261,6 +278,10 @@ impl RemoteAnn {
     /// would silently answer from a stale index.
     pub(crate) fn mark_unavailable(&self) {
         self.set_state(AnnState::Unavailable);
+        self.record_error(
+            "remote vector sync pending at a read-only open; reopen read-write to flush it"
+                .to_string(),
+        );
     }
 
     /// A new mutation invalidates a ready graph; an outage stays visible until
@@ -493,13 +514,16 @@ impl RemoteAnn {
                 for op in ops.into_iter().skip(index) {
                     pending.push_front(op);
                 }
+                drop(pending);
                 self.set_state(AnnState::Unavailable);
+                self.record_error(format!("{error:#}"));
                 return Err(error);
             }
         }
 
         // A clear leaves the generation empty and not searchable until the next
         // build; any other successful flush makes the index ready.
+        self.clear_error();
         self.set_state(if matches!(ops.last(), Some(PendingOp::Clear)) {
             AnnState::NotBuilt
         } else {
@@ -583,6 +607,7 @@ impl AnnBackend for RemoteAnn {
     fn build(&self) -> Result<()> {
         let _guard = self.flush_guard.lock().unwrap_or_else(|p| p.into_inner());
         self.flush_locked()?;
+        self.clear_error();
         self.set_state(AnnState::Ready);
         Ok(())
     }
@@ -612,9 +637,15 @@ impl AnnBackend for RemoteAnn {
             "outputFields": ["chunk_id"],
             "searchParams": {"metric_type": "COSINE", "params": {}},
         });
-        let value = self
-            .post(PostRequest::idempotent(PATH_SEARCH, body))
-            .map_err(unavailable)?;
+        let value = match self.post(PostRequest::idempotent(PATH_SEARCH, body)) {
+            Ok(value) => value,
+            Err(error) => {
+                let error = unavailable(error);
+                self.set_state(AnnState::Unavailable);
+                self.record_error(format!("{error:#}"));
+                return Err(error);
+            }
+        };
         let hits = rows_of(&value)?;
         let mut results = Vec::with_capacity(hits.len());
         for hit in hits {
@@ -684,6 +715,10 @@ impl AnnBackend for RemoteAnn {
 
     fn pending(&self) -> usize {
         self.pending_len()
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|slot| slot.clone())
     }
 
     fn flush(&self) -> Result<()> {

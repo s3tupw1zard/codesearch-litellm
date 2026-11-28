@@ -108,6 +108,14 @@ pub trait AnnBackend: Send + Sync {
         0
     }
 
+    /// Summary of the most recent failure that made the backend `Unavailable`
+    /// (a failed flush or a failed remote search). `None` for the local
+    /// backend and after a successful flush. Callers surface this verbatim in
+    /// status output so an outage is diagnosable without reading logs.
+    fn last_error(&self) -> Option<String> {
+        None
+    }
+
     /// Apply queued mutations. Callers must invoke this AFTER dropping the
     /// store's write guard. No-op for the local backend.
     fn flush(&self) -> Result<()> {

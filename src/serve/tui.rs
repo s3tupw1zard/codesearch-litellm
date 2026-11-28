@@ -1710,6 +1710,10 @@ mod family_note_tests {
             csharp_index: crate::serve::CSharpIndexStatus::None,
             csharp_error: None,
             typescript_index: crate::serve::CSharpIndexStatus::None,
+            vector_backend: None,
+            vector_backend_state: None,
+            pending_remote_writes: None,
+            last_flush_error: None,
         };
         let repos = vec![
             (main.clone(), info),
@@ -1723,6 +1727,10 @@ mod family_note_tests {
                     csharp_index: crate::serve::CSharpIndexStatus::None,
                     csharp_error: None,
                     typescript_index: crate::serve::CSharpIndexStatus::None,
+                    vector_backend: None,
+                    vector_backend_state: None,
+                    pending_remote_writes: None,
+                    last_flush_error: None,
                 },
             ),
             (
@@ -1735,6 +1743,10 @@ mod family_note_tests {
                     csharp_index: crate::serve::CSharpIndexStatus::None,
                     csharp_error: None,
                     typescript_index: crate::serve::CSharpIndexStatus::None,
+                    vector_backend: None,
+                    vector_backend_state: None,
+                    pending_remote_writes: None,
+                    last_flush_error: None,
                 },
             ),
         ];
@@ -1769,6 +1781,10 @@ mod family_note_tests {
             csharp_index: crate::serve::CSharpIndexStatus::None,
             csharp_error: None,
             typescript_index: crate::serve::CSharpIndexStatus::None,
+            vector_backend: None,
+            vector_backend_state: None,
+            pending_remote_writes: None,
+            last_flush_error: None,
         };
         // Snapshot order puts the worktree BEFORE its main: the skip branch
         // must hold it back and re-emit it under the main.
@@ -1797,6 +1813,10 @@ mod family_note_tests {
             csharp_index: crate::serve::CSharpIndexStatus::None,
             csharp_error: None,
             typescript_index: crate::serve::CSharpIndexStatus::None,
+            vector_backend: None,
+            vector_backend_state: None,
+            pending_remote_writes: None,
+            last_flush_error: None,
         };
         // The main is absent from the snapshot (e.g. evicted): the defensive
         // tail still renders the worktree, indented, never dropped.

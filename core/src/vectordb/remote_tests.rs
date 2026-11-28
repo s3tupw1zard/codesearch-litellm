@@ -230,6 +230,61 @@ fn a_failed_batch_keeps_the_unapplied_operations_for_retry() {
 }
 
 #[test]
+fn last_error_summary_survives_until_a_successful_flush() {
+    let mock = Arc::new(MockTransport::new());
+    mock.push_error(VectorTransportError::Server {
+        status: 503,
+        retry_after: None,
+        message: "overloaded".to_owned(),
+    });
+    let ann = ann(&mock);
+    ann.add(&[(1, vec![0.0, 0.0])]).expect("stage");
+    assert!(ann.last_error().is_none(), "nothing failed yet");
+
+    ann.flush().expect_err("outage");
+    let summary = ann
+        .last_error()
+        .expect("a failed flush must leave a caller-facing cause");
+    assert!(
+        summary.contains(ANN_UNAVAILABLE_MSG) && summary.contains("503"),
+        "got: {summary}"
+    );
+
+    mock.push_ok(json!({"code": 0, "data": {}}));
+    ann.flush().expect("retry succeeds");
+    assert!(
+        ann.last_error().is_none(),
+        "a confirmed flush clears the stale cause"
+    );
+}
+
+#[test]
+fn a_failed_search_marks_the_backend_unavailable_with_the_cause() {
+    let mock = Arc::new(MockTransport::new());
+    let ann = ann(&mock);
+    ann.build().expect("ready");
+    mock.push_error(VectorTransportError::Server {
+        status: 500,
+        retry_after: None,
+        message: "backend down".to_owned(),
+    });
+
+    ann.search(&[0.0, 0.0], 5).expect_err("outage");
+    assert_eq!(ann.state(), AnnState::Unavailable);
+    // `explore similar` resolves the source embedding through the same gate.
+    let embedding = ann.get_embedding(1).expect_err("outage");
+    assert!(
+        format!("{embedding:#}").contains(ANN_UNAVAILABLE_MSG),
+        "an unavailable backend must not return `None` (reads as 'chunk missing')"
+    );
+    let summary = ann.last_error().expect("cause");
+    assert!(
+        summary.contains(ANN_UNAVAILABLE_MSG) && summary.contains("500"),
+        "got: {summary}"
+    );
+}
+
+#[test]
 fn a_401_and_a_403_are_not_retried_and_never_return_an_empty_result() {
     for error in [
         VectorTransportError::Unauthorized,

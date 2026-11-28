@@ -270,18 +270,107 @@ pub(crate) fn aggregate_serve_index_status(
     (indexed_repos > 0, status, status_message)
 }
 
-/// Status/message for a single routed store's index.
+/// Additive backend fields for `status` answers.
 ///
-/// `indexed` (the HNSW graph is built and committed) is load-bearing: a store
-/// with chunks but no built graph is NOT searchable — `VectorStore::search`
-/// fails with "Index not built" — so it must not read as `ready`. During a
-/// rebuild there is a window where chunks are inserted but `build_index()` has
-/// not run yet, which is exactly when an operator asks "is the migration done?".
-pub(crate) fn single_index_status(
+/// Kept separate from the counts so a backend outage can never be rendered as
+/// `total_chunks == 0` / "not indexed": the local chunk catalogue is still
+/// intact and lexical search still answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BackendSurface {
+    pub kind: Option<String>,
+    pub state: Option<String>,
+    pub pending: Option<usize>,
+    pub last_error: Option<String>,
+}
+
+impl BackendSurface {
+    pub(crate) fn from_store(store: &crate::vectordb::VectorStore) -> Self {
+        Self {
+            kind: Some(store.backend_kind().as_str().to_string()),
+            state: Some(store.backend_state().as_str().to_string()),
+            pending: Some(store.pending_backend_changes()),
+            last_error: store.last_backend_error(),
+        }
+    }
+
+    /// Backend kind recorded in `metadata.json` for a repo that is not open
+    /// (state and pending work need a live store).
+    pub(crate) fn kind_from_metadata(db_path: &Path) -> Option<String> {
+        let metadata_path = db_path.join("metadata.json");
+        let content = std::fs::read_to_string(metadata_path).ok()?;
+        let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+        json.get("vector_backend")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.state.as_deref() == Some("unavailable")
+    }
+}
+
+/// Reduce per-store backend surfaces for a group answer.
+///
+/// An outage anywhere wins (the group is not fully searchable), then a build,
+/// then ready. Mixed kinds stay explicit rather than silently picking one.
+pub(crate) fn merge_backend_surfaces(surfaces: &[BackendSurface]) -> BackendSurface {
+    let kinds: Vec<&str> = surfaces
+        .iter()
+        .filter_map(|surface| surface.kind.as_deref())
+        .collect();
+    let kind = match kinds.as_slice() {
+        [] => None,
+        [only, ..] if kinds.iter().all(|candidate| candidate == only) => Some((*only).to_string()),
+        _ => Some("mixed".to_string()),
+    };
+    let state = if surfaces.iter().any(BackendSurface::is_unavailable) {
+        Some("unavailable".to_string())
+    } else if surfaces
+        .iter()
+        .any(|surface| surface.state.as_deref() == Some("building"))
+    {
+        Some("building".to_string())
+    } else if !surfaces.is_empty()
+        && surfaces
+            .iter()
+            .all(|surface| surface.state.as_deref() == Some("ready"))
+    {
+        Some("ready".to_string())
+    } else {
+        surfaces.iter().find_map(|surface| surface.state.clone())
+    };
+    BackendSurface {
+        kind,
+        state,
+        pending: Some(surfaces.iter().filter_map(|s| s.pending).sum()),
+        last_error: surfaces.iter().find_map(|s| s.last_error.clone()),
+    }
+}
+
+/// Status/message for a single routed store's index, with the backend
+/// lifecycle taken into account.
+///
+/// An `unavailable` backend outranks the chunk/`indexed` heuristic: a remote
+/// outage leaves chunks on disk and the graph unsearchable, which the old
+/// branches would report as "building" (or, with no chunks yet, as an empty
+/// index). The explicit status and message let a caller retry later instead
+/// of falling back to grep as if the code were absent.
+pub(crate) fn single_index_status_with_backend(
     total_chunks: usize,
     indexed: bool,
     indexing: bool,
+    backend_state: Option<&str>,
 ) -> (String, String) {
+    if backend_state == Some("unavailable") {
+        return (
+            "unavailable".to_string(),
+            format!(
+                "Vector backend unavailable: {total_chunks} chunk(s) stay locally indexed and lexical \
+                 (literal) search still answers, but semantic search fails until the backend recovers. \
+                 Retry later; see last_flush_error for the cause."
+            ),
+        );
+    }
     if indexing {
         ("building".to_string(), REBUILD_RUNNING_MESSAGE.to_string())
     } else if total_chunks == 0 {

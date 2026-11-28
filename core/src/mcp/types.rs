@@ -412,6 +412,21 @@ pub struct IndexStatusResponse {
     /// MCP mode: "serve_hub" or "stdio"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Configured vector backend: "local" or "litellm". Additive: older
+    /// clients ignore it, and it stays absent when no store was opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_backend: Option<String>,
+    /// Backend lifecycle: "ready" | "building" | "not_built" | "unavailable".
+    /// `unavailable` is an outage, never "not indexed": local chunk counts and
+    /// lexical search stay valid while it is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_backend_state: Option<String>,
+    /// Remote mutations staged but not yet confirmed by the backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_remote_writes: Option<usize>,
+    /// Last failure that took a remote backend out of service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_flush_error: Option<String>,
 }
 
 /// Search result item — returned by literal search
@@ -623,6 +638,19 @@ pub struct RepoInfo {
     /// the signal that tells the two apart. Absent when stats were read fine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Configured vector backend for this repo ("local" or "litellm").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_backend: Option<String>,
+    /// Live backend lifecycle when the store was open; absent for a repo
+    /// reported from disk metadata only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_backend_state: Option<String>,
+    /// Remote mutations staged but not yet confirmed by the backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_remote_writes: Option<usize>,
+    /// Last failure that took a remote backend out of service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_flush_error: Option<String>,
 }
 
 /// Health response served by `codesearch serve` at GET /health.
@@ -742,6 +770,10 @@ mod tests {
             lock_status: "available".to_string(),
             groups: vec![],
             error,
+            vector_backend: None,
+            vector_backend_state: None,
+            pending_remote_writes: None,
+            last_flush_error: None,
         }
     }
 

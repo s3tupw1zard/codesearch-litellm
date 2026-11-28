@@ -29,7 +29,7 @@ pub fn compute_projects_snapshot(serve_state: &dyn ServeHandle) -> (Vec<RepoInfo
     for (alias, path) in &config.repos {
         let db_path = path.join(crate::constants::DB_DIR_NAME);
 
-        let (total_chunks, total_files, model, lock_status, error) = if db_path.exists() {
+        let (total_chunks, total_files, model, lock_status, error, backend) = if db_path.exists() {
             let (model_name, _dims) = read_model_metadata(&db_path);
 
             // For repos already opened in DashMap, use the live SharedStores for stats
@@ -38,10 +38,15 @@ pub fn compute_projects_snapshot(serve_state: &dyn ServeHandle) -> (Vec<RepoInfo
             let opened = serve_state.get_opened_stores(alias);
             // Never wait on the store lock: an indexing run holds it for
             // whole batches, and status must answer immediately.
-            let stats_result = opened
-                .as_ref()
-                .and_then(|stores| stores.vector_store.try_read().ok().map(|vs| vs.stats()));
-            if let Some(stats_result) = stats_result {
+            let stats_result = opened.as_ref().and_then(|stores| {
+                stores.vector_store.try_read().ok().map(|vs| {
+                    (
+                        vs.stats(),
+                        crate::mcp::responses::BackendSurface::from_store(&vs),
+                    )
+                })
+            });
+            if let Some((stats_result, backend)) = stats_result {
                 // `0 chunks` alone reads exactly like "not indexed yet" — the
                 // repo may in fact be full and simply failing to answer (the
                 // read-only-incident shape this branch exists for). Attribute
@@ -64,6 +69,7 @@ pub fn compute_projects_snapshot(serve_state: &dyn ServeHandle) -> (Vec<RepoInfo
                         .unwrap_or("unknown")
                         .to_string(),
                     error,
+                    backend,
                 )
             } else {
                 // Not opened, or its store is busy — persisted stats from
@@ -88,10 +94,21 @@ pub fn compute_projects_snapshot(serve_state: &dyn ServeHandle) -> (Vec<RepoInfo
                     model_name,
                     lock_status.to_string(),
                     None,
+                    crate::mcp::responses::BackendSurface {
+                        kind: crate::mcp::responses::BackendSurface::kind_from_metadata(&db_path),
+                        ..Default::default()
+                    },
                 )
             }
         } else {
-            (0, 0, "not indexed".to_string(), "unknown".to_string(), None)
+            (
+                0,
+                0,
+                "not indexed".to_string(),
+                "unknown".to_string(),
+                None,
+                crate::mcp::responses::BackendSurface::default(),
+            )
         };
 
         repos_info.push(RepoInfo {
@@ -104,6 +121,10 @@ pub fn compute_projects_snapshot(serve_state: &dyn ServeHandle) -> (Vec<RepoInfo
             lock_status,
             groups: project_groups.get(alias).cloned().unwrap_or_default(),
             error,
+            vector_backend: backend.kind,
+            vector_backend_state: backend.state,
+            pending_remote_writes: backend.pending,
+            last_flush_error: backend.last_error,
         });
     }
 
@@ -198,6 +219,10 @@ impl CodesearchService {
                         project_path: format!("serve mode — {} repo(s)", repo_count),
                         error_message: None,
                         mode: self.mcp_mode(),
+                        vector_backend: None,
+                        vector_backend_state: None,
+                        pending_remote_writes: None,
+                        last_flush_error: None,
                     };
                     let json =
                         serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
@@ -246,6 +271,10 @@ impl CodesearchService {
                     project_path: format!("serve mode — {} repo(s)", repo_count),
                     error_message: None,
                     mode: self.mcp_mode(),
+                    vector_backend: None,
+                    vector_backend_state: None,
+                    pending_remote_writes: None,
+                    last_flush_error: None,
                 };
 
                 let json = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
@@ -276,6 +305,10 @@ impl CodesearchService {
                     project_path: self.project_path.display().to_string(),
                     error_message: None,
                     mode: self.mcp_mode(),
+                    vector_backend: None,
+                    vector_backend_state: None,
+                    pending_remote_writes: None,
+                    last_flush_error: None,
                 };
                 let json = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
                 return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
@@ -297,6 +330,7 @@ impl CodesearchService {
             let aliases = ctx.aliases();
             let mut stats_warnings: Vec<String> = Vec::new();
             let mut failed_count = 0usize;
+            let mut backend_surfaces: Vec<crate::mcp::responses::BackendSurface> = Vec::new();
 
             for (i, store_arc) in sv.iter().enumerate() {
                 // Never wait on the store lock: an indexing run holds it for
@@ -304,13 +338,15 @@ impl CodesearchService {
                 // answer immediately — the same contract as list_projects. A
                 // busy store is attributed to THIS store, never skipped
                 // silently.
-                let stats_result = store_arc
-                    .vector_store
-                    .try_read()
-                    .ok()
-                    .map(|store| store.stats());
+                let stats_result = store_arc.vector_store.try_read().ok().map(|store| {
+                    (
+                        store.stats(),
+                        crate::mcp::responses::BackendSurface::from_store(&store),
+                    )
+                });
                 match stats_result {
-                    Some(Ok(stats)) => {
+                    Some((Ok(stats), backend)) => {
+                        backend_surfaces.push(backend);
                         total_chunks += stats.total_chunks;
                         total_files += stats.total_files;
                         if stats.max_chunk_id > max_chunk_id {
@@ -329,7 +365,8 @@ impl CodesearchService {
                     // store is down". This is the tool whose job is reporting index
                     // health, so it must not stay silent on the one signal that
                     // matters here: bind the error, carry it, never `Err(_)`.
-                    Some(Err(ref e)) => {
+                    Some((Err(ref e), backend)) => {
+                        backend_surfaces.push(backend);
                         all_indexed = false;
                         failed_count += 1;
                         note_store_failure(&mut stats_warnings, aliases, i, "stats", e);
@@ -351,17 +388,27 @@ impl CodesearchService {
                 }
             }
 
+            let backend = crate::mcp::responses::merge_backend_surfaces(&backend_surfaces);
             let any_indexing = self
                 .serve_state
                 .as_ref()
                 .is_some_and(|s| ctx.aliases().iter().any(|a| s.is_indexing(a)));
-            let (status, status_message) = index_status_summary(
+            let (mut status, mut status_message) = index_status_summary(
                 sv.len(),
                 failed_count,
                 total_chunks,
                 all_built,
                 any_indexing,
             );
+            if backend.is_unavailable() {
+                status = "unavailable".to_string();
+                status_message = format!(
+                    "Vector backend unavailable for at least one repo in this group: \
+                     {total_chunks} chunk(s) stay locally indexed and lexical search still answers, \
+                     but semantic search fails until it recovers. Retry later; see \
+                     last_flush_error for the cause."
+                );
+            }
 
             let response = IndexStatusResponse {
                 indexed: all_indexed,
@@ -376,20 +423,30 @@ impl CodesearchService {
                 project_path: format!("group with {} repo(s)", sv.len()),
                 error_message: None,
                 mode: self.mcp_mode(),
+                vector_backend: backend.kind,
+                vector_backend_state: backend.state,
+                pending_remote_writes: backend.pending,
+                last_flush_error: backend.last_error,
             };
 
             return respond_with_object(&response, &stats_warnings);
         }
 
         // Single-store path
-        let stats = match self
+        let (stats, backend) = match self
             .with_vector_store_read_for(
-                |store| store.stats().context("Error getting index stats"),
+                |store| {
+                    let stats = store.stats().context("Error getting index stats")?;
+                    Ok((
+                        stats,
+                        crate::mcp::responses::BackendSurface::from_store(store),
+                    ))
+                },
                 ctx.stores.clone(),
             )
             .await
         {
-            Ok(s) => s,
+            Ok(result) => result,
             Err(e) => {
                 let response = IndexStatusResponse {
                     indexed: false,
@@ -407,6 +464,10 @@ impl CodesearchService {
                     project_path: self.project_path.display().to_string(),
                     error_message: Some(format!("{}", e)),
                     mode: self.mcp_mode(),
+                    vector_backend: None,
+                    vector_backend_state: None,
+                    pending_remote_writes: None,
+                    last_flush_error: None,
                 };
                 let json = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
                 return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
@@ -414,14 +475,19 @@ impl CodesearchService {
         };
 
         // Determine status based on database state. `stats.indexed` (the HNSW
-        // graph is built) is load-bearing — see `single_index_status`.
+        // graph is built) is load-bearing — see
+        // `single_index_status_with_backend`.
         let indexing = self
             .serve_state
             .as_ref()
             .zip(ctx.project_alias.as_deref())
             .is_some_and(|(s, a)| s.is_indexing(a));
-        let (status, status_message) =
-            single_index_status(stats.total_chunks, stats.indexed, indexing);
+        let (status, status_message) = single_index_status_with_backend(
+            stats.total_chunks,
+            stats.indexed,
+            indexing,
+            backend.state.as_deref(),
+        );
 
         let response = IndexStatusResponse {
             indexed: stats.indexed,
@@ -439,6 +505,10 @@ impl CodesearchService {
             project_path: self.project_path.display().to_string(),
             error_message: None,
             mode: self.mcp_mode(),
+            vector_backend: backend.kind,
+            vector_backend_state: backend.state,
+            pending_remote_writes: backend.pending,
+            last_flush_error: backend.last_error,
         };
 
         let json = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
@@ -520,7 +590,7 @@ impl CodesearchService {
             let db_path = path.join(crate::constants::DB_DIR_NAME);
 
             // Get stats
-            let (total_chunks, total_files, model, lock_status) = if db_path.exists() {
+            let (total_chunks, total_files, model, lock_status, backend) = if db_path.exists() {
                 let (model_name, dims) = read_model_metadata(&db_path);
 
                 let lock = if crate::index::is_database_locked(&db_path) {
@@ -529,22 +599,41 @@ impl CodesearchService {
                     "available"
                 };
 
+                let fallback_kind =
+                    crate::mcp::responses::BackendSurface::kind_from_metadata(&db_path);
                 if let Ok(store) = VectorStore::new(&db_path, dims) {
+                    let backend = crate::mcp::responses::BackendSurface::from_store(&store);
                     if let Ok(stats) = store.stats() {
                         (
                             stats.total_chunks,
                             stats.total_files,
                             model_name,
                             lock.to_string(),
+                            backend,
                         )
                     } else {
-                        (0, 0, model_name, lock.to_string())
+                        (0, 0, model_name, lock.to_string(), backend)
                     }
                 } else {
-                    (0, 0, model_name, "readonly".to_string())
+                    (
+                        0,
+                        0,
+                        model_name,
+                        "readonly".to_string(),
+                        crate::mcp::responses::BackendSurface {
+                            kind: fallback_kind,
+                            ..Default::default()
+                        },
+                    )
                 }
             } else {
-                (0, 0, "not indexed".to_string(), "unknown".to_string())
+                (
+                    0,
+                    0,
+                    "not indexed".to_string(),
+                    "unknown".to_string(),
+                    crate::mcp::responses::BackendSurface::default(),
+                )
             };
 
             // Stdio mode is single-repo-at-a-time CLI usage, not the live multi-repo
@@ -561,6 +650,10 @@ impl CodesearchService {
                 lock_status,
                 groups: project_groups.get(alias).cloned().unwrap_or_default(),
                 error: None,
+                vector_backend: backend.kind,
+                vector_backend_state: backend.state,
+                pending_remote_writes: backend.pending,
+                last_flush_error: backend.last_error,
             });
         }
 
