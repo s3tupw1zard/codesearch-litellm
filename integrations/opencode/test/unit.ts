@@ -12,7 +12,7 @@
 import assert from "node:assert/strict"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
-import { astGrepToolNames, HealthRunner, shellGrepTargets, stripJsonc, waitRebuildSettled } from "../codesearch.ts"
+import { astGrepToolNames, backendGuidance, formatBackendSurface, HealthRunner, outageRescueNotice, resultShowsBackendOutage, semanticBackendState, semanticBackendUnavailable, shellGrepTargets, shouldSuppressRescue, stripJsonc, waitRebuildSettled } from "../codesearch.ts"
 
 type Loose = Record<string, any>
 
@@ -75,6 +75,71 @@ function testAstGrepToolNames(): void {
     ["ast_grep_search", "ast_grep_edit", "ast-grep_search"],
     "ast-grep-shaped names are returned in tool-map order",
   )
+}
+
+/* ------------------------------------------------------------------ *
+ * Vector backend surface (additive status fields)
+ * ------------------------------------------------------------------ */
+
+function testBackendSurface(): void {
+  // Absent/unknown data must stay "unknown", never "unavailable".
+  assert.equal(semanticBackendState(undefined), "unknown")
+  assert.equal(semanticBackendState({}), "unknown")
+  assert.equal(semanticBackendState({ vector_backend_state: "ready" }), "ready")
+  assert.equal(semanticBackendState({ vector_backend_state: "building" }), "building")
+  assert.equal(semanticBackendState({ vector_backend_state: "not_built" }), "not_built")
+  assert.equal(semanticBackendState({ vector_backend_state: "unavailable" }), "unavailable")
+  assert.equal(semanticBackendState({ vector_backend_state: "bogus" }), "unknown")
+
+  assert.equal(semanticBackendUnavailable(undefined), false)
+  assert.equal(semanticBackendUnavailable({ vector_backend_state: "building" }), false, "a build is not an outage")
+  assert.equal(semanticBackendUnavailable({ vector_backend_state: "unavailable" }), true)
+
+  // Status rendering: empty when the server is older, full when degraded.
+  assert.equal(formatBackendSurface(undefined), "")
+  assert.equal(
+    formatBackendSurface({ vector_backend: "litellm", vector_backend_state: "ready", pending_remote_writes: 0 }),
+    "litellm/ready",
+    "a clean queue is not noise",
+  )
+  assert.equal(
+    formatBackendSurface({
+      vector_backend: "litellm",
+      vector_backend_state: "unavailable",
+      pending_remote_writes: 3,
+      last_flush_error: "401 unauthorized",
+    }),
+    "litellm/unavailable — 3 pending remote write(s) — last error: 401 unauthorized",
+  )
+  assert.equal(formatBackendSurface({ vector_backend: "local" }), "local/unknown")
+
+  // Guidance only on an outage, and it names the surviving tools.
+  assert.equal(backendGuidance({ vector_backend_state: "ready" }), "")
+  assert.equal(backendGuidance(undefined), "")
+  const guidance = backendGuidance({ vector_backend_state: "unavailable" })
+  assert.match(guidance, /mode="literal"/)
+  assert.match(guidance, /find/)
+  assert.match(guidance, /outline/)
+
+  // Zero-hit rescue must not run on an outage or a down hub.
+  assert.equal(shouldSuppressRescue(undefined, "ok"), false)
+  assert.equal(shouldSuppressRescue({ vector_backend_state: "unavailable" }, "ok"), true)
+  assert.equal(shouldSuppressRescue(undefined, "down"), true)
+  const notice = outageRescueNotice("inriver", {
+    vector_backend: "litellm",
+    vector_backend_state: "unavailable",
+    pending_remote_writes: 2,
+    last_flush_error: "timeout",
+  })
+  assert.match(notice, /project "inriver"/)
+  assert.match(notice, /litellm\/unavailable/)
+  assert.match(notice, /not evidence the code is absent/)
+  assert.match(notice, /literal search, find and explore/)
+
+  // The server's outage wording is recognised; ordinary empties are not.
+  assert.equal(resultShowsBackendOutage("Vector backend unavailable. The ANN backend cannot serve"), true)
+  assert.equal(resultShowsBackendOutage("semantic backend unavailable for repo 'x'"), true)
+  assert.equal(resultShowsBackendOutage("No matches found"), false)
 }
 
 /* ------------------------------------------------------------------ *
@@ -482,6 +547,7 @@ async function testWaitRebuildSettledLongPoll(): Promise<void> {
 async function main(): Promise<void> {
   testStripJsonc()
   testAstGrepToolNames()
+  testBackendSurface()
   testShellGrepTargets()
   testShellGrepTargetsWin32()
   await testWaitRebuildSettled()

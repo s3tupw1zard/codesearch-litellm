@@ -8079,6 +8079,10 @@ async fn status_annotates_worktree_of_from_family_identity() {
         csharp_index: CSharpIndexStatus::None,
         csharp_error: None,
         typescript_index: CSharpIndexStatus::None,
+        vector_backend: None,
+        vector_backend_state: None,
+        pending_remote_writes: None,
+        last_flush_error: None,
     };
     state
         .status_snapshot

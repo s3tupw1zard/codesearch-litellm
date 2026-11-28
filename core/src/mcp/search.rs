@@ -26,6 +26,32 @@ pub(crate) fn is_index_not_built_str(err: &str) -> bool {
     err.contains(crate::vectordb::INDEX_NOT_BUILT_MSG)
 }
 
+/// Whether an error chain is the remote backend's "out of service" leaf.
+///
+/// Deliberately distinct from "not built": an outage leaves the local chunk
+/// catalogue and FTS intact, so hybrid/auto can still answer lexically. The
+/// caller must say that instead of letting the empty vector half read as
+/// "no matches" (risk 4 in `.docs/vector-backend-analysis.md`).
+pub(crate) fn is_backend_unavailable(e: &anyhow::Error) -> bool {
+    let leaf = crate::vectordb::ann::ANN_UNAVAILABLE_MSG;
+    e.chain().any(|cause| cause.to_string().contains(leaf))
+}
+
+/// String twin of [`is_backend_unavailable`] for fan-out failure strings.
+pub(crate) fn is_backend_unavailable_str(err: &str) -> bool {
+    err.contains(crate::vectordb::ann::ANN_UNAVAILABLE_MSG)
+}
+
+/// The caller-facing signal for a degraded semantic half. `scope` names the
+/// repo(s) when the answer covers a fan-out; `None` for the single repo.
+pub(crate) fn backend_unavailable_warning(scope: Option<&str>, err: &str) -> String {
+    let subject = scope.unwrap_or("the repo in scope");
+    format!(
+        "semantic backend unavailable for {subject} — lexical (literal) search results are \
+         still available; retry semantic search after the backend recovers. Detail: {err}"
+    )
+}
+
 /// How the single-project semantic path answers the first-build pending
 /// state. Pure so the branch is testable without an embedding model —
 /// semantic search needs one to reach the vector store, and the house
@@ -421,12 +447,23 @@ impl CodesearchService {
                 // ("Error reading from project-routed vector store"), which
                 // hides the actual fault and makes remote diagnosis guesswork.
                 if mode == "semantic" {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Error searching vector store: {:#}",
-                        e
-                    ))]));
+                    let detail = format!("{e:#}");
+                    let message = if is_backend_unavailable(&e) {
+                        format!(
+                            "Semantic backend unavailable, and semantic mode has no lexical \
+                             fallback: {detail}"
+                        )
+                    } else {
+                        format!("Error searching vector store: {detail}")
+                    };
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(message)]));
                 }
-                single_warnings.push(format!("vector search failed: {e:#}"));
+                single_warnings.push(if is_backend_unavailable(&e) {
+                    let subject = ctx.project_alias.as_deref().unwrap_or("this repo");
+                    backend_unavailable_warning(Some(subject), &format!("{e:#}"))
+                } else {
+                    format!("vector search failed: {e:#}")
+                });
                 Vec::new()
             }
         };
@@ -1058,19 +1095,35 @@ impl CodesearchService {
                             .map(|(alias, err)| format!("  - {alias}: {err}"))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                            "Error searching vector store: {} of {} repo(s) in scope failed \
-                             and none returned results:\n{}",
-                            real_failures.len(),
-                            vector_aliases.len(),
-                            detail
-                        ))]));
+                        let outage = real_failures
+                            .iter()
+                            .any(|(_, err)| is_backend_unavailable_str(err));
+                        let message = if outage {
+                            format!(
+                                "Semantic backend unavailable for {} of {} repo(s) in scope, and \
+                                 semantic mode has no lexical fallback:\n{}",
+                                real_failures.len(),
+                                vector_aliases.len(),
+                                detail
+                            )
+                        } else {
+                            format!(
+                                "Error searching vector store: {} of {} repo(s) in scope failed \
+                                 and none returned results:\n{}",
+                                real_failures.len(),
+                                vector_aliases.len(),
+                                detail
+                            )
+                        };
+                        return Ok(CallToolResult::success(vec![ContentBlock::text(message)]));
                     }
-                    search_warnings.extend(
-                        real_failures.iter().map(|(alias, err)| {
+                    search_warnings.extend(real_failures.iter().map(|(alias, err)| {
+                        if is_backend_unavailable_str(err) {
+                            backend_unavailable_warning(Some(&format!("repo '{alias}'")), err)
+                        } else {
                             format!("repo '{alias}' vector search failed: {err}")
-                        }),
-                    );
+                        }
+                    }));
                 }
                 results
             }

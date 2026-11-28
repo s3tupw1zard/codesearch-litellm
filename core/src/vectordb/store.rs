@@ -1917,6 +1917,12 @@ impl VectorStore {
         self.ann.pending()
     }
 
+    /// Last failure that took a remote backend out of service, if any.
+    /// `None` for the local backend and after a successful flush.
+    pub fn last_backend_error(&self) -> Option<String> {
+        self.ann.last_error()
+    }
+
     /// Flush every staged remote mutation, in commit order.
     ///
     /// Callers must hold no store write guard (the local backend's flush is a
@@ -3055,6 +3061,74 @@ mod tests {
         assert!(hits[1].score < 1.0 && hits[1].score > 0.0);
         assert_eq!(hits[0].path, "src/a.rs");
         assert_eq!(hits[1].path, "src/c.rs");
+    }
+
+    #[test]
+    fn backend_surface_reports_each_lifecycle_state_without_touching_counts() {
+        use crate::vectordb::ann::mock::MockAnn;
+
+        for (state, label) in [
+            (AnnState::Ready, "ready"),
+            (AnnState::Building, "building"),
+            (AnnState::Unavailable, "unavailable"),
+        ] {
+            let temp_dir = tempdir().unwrap();
+            let db_path = temp_dir.path().join("surface.db");
+            let mut store = VectorStore::new(&db_path, 4).unwrap();
+            store
+                .insert_chunks_with_ids(vec![drift_chunk("src/a.rs", "fn a() {}", 0)])
+                .unwrap();
+            store.build_index().unwrap();
+            let before = store.stats().unwrap();
+            store.replace_backend_for_test(Box::new(MockAnn::with_state(4, state)));
+
+            let surface = crate::mcp::responses::BackendSurface::from_store(&store);
+            assert_eq!(surface.kind.as_deref(), Some("local"), "{label}");
+            assert_eq!(surface.state.as_deref(), Some(label), "{label}");
+            assert_eq!(surface.pending, Some(0), "{label}");
+            assert!(surface.last_error.is_none(), "{label}");
+            assert_eq!(surface.is_unavailable(), state == AnnState::Unavailable);
+
+            // The local catalogue is never rewritten by a backend lifecycle
+            // change: an outage must not render as `total_chunks == 0`.
+            let after = store.stats().unwrap();
+            assert_eq!(after.total_chunks, before.total_chunks, "{label}");
+            assert_eq!(after.total_files, before.total_files, "{label}");
+        }
+    }
+
+    #[test]
+    fn lexical_reads_stay_available_while_semantic_reads_error_on_an_outage() {
+        use crate::vectordb::ann::mock::MockAnn;
+
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("outage-lexical.db");
+        let mut store = VectorStore::new(&db_path, 4).unwrap();
+        store
+            .insert_chunks_with_ids(vec![drift_chunk("src/a.rs", "fn a() {}", 0)])
+            .unwrap();
+        store.build_index().unwrap();
+        store.replace_backend_for_test(Box::new(MockAnn::with_state(4, AnnState::Unavailable)));
+
+        // `find` resolves hits through the chunk catalogue and FTS; `explore
+        // outline` does the same. Neither may be blanked by a remote outage.
+        let chunk = store.get_chunk(0).unwrap().expect("lexical chunk lookup");
+        assert_eq!(chunk.path, "src/a.rs");
+
+        // `search` needs the backend: an outage is an error, never an empty
+        // successful result. (`explore similar` resolves the source embedding
+        // through the backend too; the real `RemoteAnn` gating is pinned in
+        // `remote_tests` — the test mock does not implement it.)
+        let search = store.search(&[1.0, 0.0, 0.0, 0.0], 5).expect_err("outage");
+        let rendered = format!("{search:#}");
+        assert!(
+            rendered.contains("unavailable"),
+            "an outage must stay an error: {rendered}"
+        );
+        assert!(
+            !rendered.contains(crate::vectordb::INDEX_NOT_BUILT_MSG),
+            "an outage must not read as an unbuilt index: {rendered}"
+        );
     }
 
     #[test]

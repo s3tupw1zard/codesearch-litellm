@@ -68,6 +68,11 @@ pub struct RepoStatusInfo {
     pub csharp_index: CSharpIndexStatus,
     pub csharp_error: Option<String>,
     pub typescript_index: CSharpIndexStatus,
+    /// Additive vector-backend surface (None when the store is not open).
+    pub vector_backend: Option<String>,
+    pub vector_backend_state: Option<String>,
+    pub pending_remote_writes: Option<usize>,
+    pub last_flush_error: Option<String>,
 }
 
 /// One computed status pass. Cheap to clone (handlers get an `Arc`).

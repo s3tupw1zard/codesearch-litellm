@@ -4712,6 +4712,34 @@ impl ServeState {
                 .map(|c| c.load(Ordering::Relaxed))
                 .unwrap_or(0);
 
+            // Additive backend surface for /status consumers (TUI, agents):
+            // an outage must stay visible without opening the DB.
+            let backend = match self.repos.get(alias) {
+                Some(entry) => match entry.value() {
+                    RepoState::Write { stores, .. }
+                    | RepoState::Warm { stores }
+                    | RepoState::Readonly { stores } => {
+                        stores.vector_store.try_read().ok().map(|store| {
+                            (
+                                store.backend_kind().as_str().to_string(),
+                                store.backend_state().as_str().to_string(),
+                                store.pending_backend_changes(),
+                                store.last_backend_error(),
+                            )
+                        })
+                    }
+                    RepoState::Conflicted => None,
+                },
+                None => None,
+            };
+            let (vector_backend, vector_backend_state, pending_remote_writes, last_flush_error) =
+                match backend {
+                    Some((kind, state, pending, error)) => {
+                        (Some(kind), Some(state), Some(pending), error)
+                    }
+                    None => (None, None, None, None),
+                };
+
             // The repo-level indexing flag only shows as a language's `Indexing`
             // where that language applies; elsewhere (e.g. a Rust-only repo) the
             // symbol column keeps its normal None/probe result. A cached status
@@ -4800,6 +4828,10 @@ impl ServeState {
                     csharp_index,
                     csharp_error,
                     typescript_index,
+                    vector_backend,
+                    vector_backend_state,
+                    pending_remote_writes,
+                    last_flush_error,
                 },
             ));
         }
@@ -5400,6 +5432,20 @@ async fn status_handler(
             // missing main as an explicit `null`.
             if let Some(main) = worktree_of.get(alias.as_str()) {
                 entry["worktree_of"] = json!(main);
+            }
+            // Additive backend surface: absent when the repo is not open, so
+            // existing clients see the same keys they always did.
+            if let Some(kind) = info.vector_backend.as_deref() {
+                entry["vector_backend"] = json!(kind);
+            }
+            if let Some(state) = info.vector_backend_state.as_deref() {
+                entry["vector_backend_state"] = json!(state);
+            }
+            if let Some(pending) = info.pending_remote_writes {
+                entry["pending_remote_writes"] = json!(pending);
+            }
+            if let Some(error) = info.last_flush_error.as_deref() {
+                entry["last_flush_error"] = json!(error);
             }
             entry
         })

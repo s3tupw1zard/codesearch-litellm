@@ -244,7 +244,7 @@ mod helpers;
 mod instructions;
 mod literal_search;
 pub mod proxy;
-mod responses;
+pub(crate) mod responses;
 mod search;
 mod status;
 

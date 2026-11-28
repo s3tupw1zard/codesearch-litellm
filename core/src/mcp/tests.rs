@@ -3675,17 +3675,17 @@ fn index_status_summary_reports_building_while_a_rebuild_runs() {
 /// `ready` for a store whose graph was never built (`indexed == false`).
 #[test]
 fn single_index_status_requires_a_built_graph_to_report_ready() {
-    let (status, message) = super::single_index_status(403, false, false);
+    let (status, message) = super::single_index_status_with_backend(403, false, false, None);
     assert_eq!(
         status, "building",
         "403 chunks with no built graph are not searchable"
     );
     assert!(message.contains("not built"), "got: {message}");
 
-    let (status, _) = super::single_index_status(403, true, false);
+    let (status, _) = super::single_index_status_with_backend(403, true, false, None);
     assert_eq!(status, "ready");
 
-    let (status, _) = super::single_index_status(0, false, false);
+    let (status, _) = super::single_index_status_with_backend(0, false, false, None);
     assert_eq!(status, "building");
 }
 
@@ -3906,13 +3906,14 @@ fn single_index_status_reports_building_while_a_rebuild_runs() {
         ((403, true, false), "ready"),
     ];
     for ((chunks, indexed, indexing), expected) in cases {
-        let (status, message) = super::single_index_status(chunks, indexed, indexing);
+        let (status, message) =
+            super::single_index_status_with_backend(chunks, indexed, indexing, None);
         assert_eq!(
             status, expected,
             "case ({chunks},{indexed},{indexing}): {message}"
         );
     }
-    let (_, message) = super::single_index_status(403, true, true);
+    let (_, message) = super::single_index_status_with_backend(403, true, true, None);
     assert!(message.contains("rebuild"), "got: {message}");
 }
 
@@ -4238,4 +4239,102 @@ fn search_requests_parse_wait_secs_optionally() {
     let req: super::types::SearchRequest =
         serde_json::from_str(r#"{"query":"q","wait_secs":120}"#).unwrap();
     assert_eq!(req.wait_secs, Some(120));
+}
+
+// === remote backend surface on status answers =========================
+//
+// Risk 4 in `.docs/vector-backend-analysis.md`: an outage must never render
+// as an empty index or as "not indexed". These pin the mapping and the merge
+// the handlers use; the store-level lifecycle is pinned in
+// `vectordb::store::tests`.
+
+#[test]
+fn status_reports_a_local_ready_backend_independently_of_counts() {
+    let (status, message) =
+        super::responses::single_index_status_with_backend(403, true, false, Some("ready"));
+    assert_eq!(status, "ready");
+    assert_eq!(message, "Index is ready for searching.");
+}
+
+#[test]
+fn status_reports_building_and_unavailable_distinctly() {
+    let (status, message) =
+        super::responses::single_index_status_with_backend(403, false, false, Some("building"));
+    assert_eq!(status, "building");
+    assert!(message.contains("not built yet"), "got: {message}");
+
+    let (status, message) =
+        super::responses::single_index_status_with_backend(403, false, false, Some("unavailable"));
+    assert_eq!(
+        status, "unavailable",
+        "an outage outranks the chunk/`indexed` heuristic"
+    );
+    assert!(
+        message.contains("403") && message.contains("lexical"),
+        "the message must keep the local count and name the surviving lexical path: {message}"
+    );
+}
+
+#[test]
+fn backend_surfaces_merge_outage_over_build_over_ready() {
+    use super::responses::{merge_backend_surfaces, BackendSurface};
+
+    let ready = BackendSurface {
+        kind: Some("litellm".into()),
+        state: Some("ready".into()),
+        pending: Some(1),
+        last_error: None,
+    };
+    let building = BackendSurface {
+        state: Some("building".into()),
+        pending: Some(2),
+        ..Default::default()
+    };
+    let unavailable = BackendSurface {
+        state: Some("unavailable".into()),
+        pending: Some(3),
+        last_error: Some("401 unauthorized".into()),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        merge_backend_surfaces(std::slice::from_ref(&ready))
+            .state
+            .as_deref(),
+        Some("ready")
+    );
+    let merged = merge_backend_surfaces(&[ready.clone(), building]);
+    assert_eq!(merged.state.as_deref(), Some("building"));
+    assert_eq!(merged.pending, Some(3), "pending work sums across stores");
+
+    let merged = merge_backend_surfaces(&[ready, unavailable]);
+    assert_eq!(merged.state.as_deref(), Some("unavailable"));
+    assert_eq!(
+        merged.last_error.as_deref(),
+        Some("401 unauthorized"),
+        "the cause survives the merge"
+    );
+    assert!(merged.is_unavailable());
+}
+
+#[test]
+fn semantic_outage_is_a_warning_that_names_the_lexical_fallback() {
+    let error = anyhow::anyhow!(crate::vectordb::ann::ANN_UNAVAILABLE_MSG);
+    assert!(super::search::is_backend_unavailable(&error));
+    assert!(
+        !super::search::is_index_not_built(&error),
+        "an outage must not be classified as a first build"
+    );
+    assert!(super::search::is_backend_unavailable_str(&format!(
+        "{error:#}"
+    )));
+
+    let warning =
+        super::search::backend_unavailable_warning(Some("repo 'inriver'"), &format!("{error:#}"));
+    assert!(
+        warning.contains("semantic backend unavailable"),
+        "{warning}"
+    );
+    assert!(warning.contains("lexical"), "{warning}");
+    assert!(warning.contains("repo 'inriver'"), "{warning}");
 }

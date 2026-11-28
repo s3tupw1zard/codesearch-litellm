@@ -164,6 +164,79 @@ interface StatusRepo {
   total_files?: number
   model?: string
   lock_status?: string
+  /** Additive backend surface (absent on older servers). */
+  vector_backend?: string
+  vector_backend_state?: string
+  pending_remote_writes?: number
+  last_flush_error?: string
+}
+
+export type SemanticBackendState = "ready" | "building" | "not_built" | "unavailable" | "unknown"
+
+export interface BackendSurface {
+  vector_backend?: string
+  vector_backend_state?: string
+  pending_remote_writes?: number
+  last_flush_error?: string
+}
+
+/** Normalize the additive status fields; absent/unknown data stays "unknown". */
+export function semanticBackendState(repo?: BackendSurface): SemanticBackendState {
+  const raw = repo?.vector_backend_state
+  return raw === "ready" || raw === "building" || raw === "not_built" || raw === "unavailable" ? raw : "unknown"
+}
+
+/** True only for an outage — "building" is a wait state, not a degraded one. */
+export function semanticBackendUnavailable(repo?: BackendSurface): boolean {
+  return semanticBackendState(repo) === "unavailable"
+}
+
+/** One line for `/codesearch-status`: "litellm/unavailable — 3 pending …". */
+export function formatBackendSurface(repo?: BackendSurface): string {
+  const kind = repo?.vector_backend
+  const state = semanticBackendState(repo)
+  const pending = repo?.pending_remote_writes
+  const error = repo?.last_flush_error
+  if (!kind && state === "unknown" && pending === undefined && !error) return ""
+  const parts: string[] = [`${kind ?? "unknown"}/${state}`]
+  if (typeof pending === "number" && pending > 0) parts.push(`${pending} pending remote write(s)`)
+  if (error) parts.push(`last error: ${error}`)
+  return parts.join(" — ")
+}
+
+/**
+ * Guidance for the session scope block when the semantic half is out.
+ * An outage is not "not indexed": literal/BM25, find and outline still work.
+ */
+export function backendGuidance(repo?: BackendSurface): string {
+  if (!semanticBackendUnavailable(repo)) return ""
+  return (
+    `- The semantic vector backend is unavailable right now. Use search with mode="literal" (BM25), ` +
+    `find, or explore kind="outline" instead of semantic search; retry semantic search after it recovers.`
+  )
+}
+
+/**
+ * Notice for a zero-hit grep/glob while the backend is down. The empty result
+ * must not be read as "no matches" — the semantic half never ran.
+ */
+export function outageRescueNotice(project: string, repo?: BackendSurface): string {
+  const detail = formatBackendSurface(repo)
+  return (
+    `\n[codesearch] semantic backend for project "${project}" is unavailable` +
+    `${detail ? ` (${detail})` : ""}. This empty result is not evidence the code is absent: ` +
+    `literal search, find and explore outlines still work; retry semantic search after the backend recovers.`
+  )
+}
+
+/** Whether a zero-hit rescue must stay silent (hub down or semantic outage). */
+export function shouldSuppressRescue(repo?: BackendSurface, hubState?: string): boolean {
+  return hubState === "down" || semanticBackendUnavailable(repo)
+}
+
+/** Whether a tool result carries the server's explicit outage signal. */
+export function resultShowsBackendOutage(text: string): boolean {
+  return /Vector backend unavailable|semantic backend unavailable/i.test(text)
 }
 
 /* ------------------------------------------------------------------ *
@@ -1903,7 +1976,16 @@ export default {
         if (astGrepBySession.size > MAX_SEEN) astGrepBySession.clear()
 
         // 1. Opt-in auto-recall: inject index context for the user message.
-        if (settings.recall.enabled && scope.project && isLikelyCodeQuestion(userMessage.text)) {
+        // Never while the semantic backend is out (the search would only add
+        // a failing embedding round-trip per message); the cached status is
+        // the gate, so no extra call is made to decide.
+        const scopeRepo = scope.project ? status.repo(scope.project) : undefined
+        if (
+          settings.recall.enabled &&
+          scope.project &&
+          !semanticBackendUnavailable(scopeRepo) &&
+          isLikelyCodeQuestion(userMessage.text)
+        ) {
           await injectRecall(system, sessionID, userMessage.text, scope)
         }
 
@@ -1930,6 +2012,8 @@ export default {
           if (health.state === "down" && !pruneActive) {
             extra.push(`- The codesearch serve hub is unreachable right now; grep/glob is an acceptable fallback until it recovers.`)
           }
+          const backendNote = backendGuidance(scopeRepo)
+          if (backendNote) extra.push(backendNote)
           if (astGrep.length > 0) {
             extra.push(
               `- For syntax-shaped queries and multi-file mechanical rewrites, prefer the ast-grep tools (${astGrep.join(" / ")}); codesearch and grep match text, not structure.`,
@@ -1962,6 +2046,10 @@ export default {
       if (!settings.scope.warnUnindexed || !scope.project) return false
       const repo = status.repo(scope.project)
       if (!repo) return false
+      // An outage is not an empty index: chunks may be fully present while
+      // the semantic half cannot answer. The outage guidance names the real
+      // state instead of sending the agent to reindex.
+      if (semanticBackendUnavailable(repo)) return false
       if (typeof repo.total_chunks === "number" && repo.total_chunks === 0) return true
       return !repo.model || repo.model === "unknown"
     }
@@ -2148,7 +2236,14 @@ export default {
 
     async function rescueEmptyResult(event: Loose, result: Loose, scope: ScopeInfo): Promise<void> {
       if (!settings.guards.rescue) return
-      if (health.state === "down") return
+      const repo = status.repo(scope.project ?? "")
+      if (shouldSuppressRescue(repo, health.state)) {
+        if (!semanticBackendUnavailable(repo)) return
+        const existing = typeof result.output === "string" ? result.output : ""
+        result.output = existing + outageRescueNotice(scope.project ?? "this project", repo)
+        logRescue(`suppressed empty-result rescue on backend outage (${scope.project ?? "?"})`)
+        return
+      }
       const pattern = extractPattern(event)
       if (!pattern || pattern.length > 500) return
       // Glob patterns are not search queries: skip when the pattern is just a
@@ -2219,6 +2314,10 @@ export default {
               ? ` — ${repo.total_chunks ?? "?"} chunks, ${repo.total_files ?? "?"} files, model=${repo.model ?? "?"}, state=${repo.lock_status ?? "?"}`
               : " (not in the latest status snapshot)"),
         )
+        if (repo) {
+          const backend = formatBackendSurface(repo)
+          if (backend) lines.push(`semantic backend: ${backend}`)
+        }
       } else if (scope.siblings.length) {
         lines.push(`workspace projects: ${scope.siblings.join(", ")}`)
       } else {
@@ -2253,18 +2352,27 @@ export default {
               return
             }
             try {
+              // Fall back to literal/BM25 when the semantic backend is out:
+              // the command stays useful and never reports an outage as "no
+              // results" (the server would return its explicit outage text).
+              const degraded = semanticBackendUnavailable(status.repo(scope.project))
               const hits = (await client.call(
                 "search",
-                { project: scope.project, query, limit: 8 },
+                degraded
+                  ? { project: scope.project, query, mode: "literal", phrase: true, limit: 8 }
+                  : { project: scope.project, query, limit: 8 },
                 { timeoutMs: 8_000, retry: false },
               )) as Loose | undefined
               const lines = formatSearchHits(hits, 8)
+              const fallbackNote = degraded
+                ? `\n\n(semantic backend unavailable — answered with literal/BM25; retry normally after it recovers)`
+                : ""
               await promptSession(
                 sessionID,
                 prompt,
                 lines.length
-                  ? `codesearch results for "${query}" (project "${scope.project}"):\n${lines.join("\n")}\n\nFetch full code with get_chunk, or refine with find/explore.`
-                  : `codesearch returned no results for "${query}" in project "${scope.project}". Try different wording, or mode literal with regex=true for exact syntax.`,
+                  ? `codesearch results for "${query}" (project "${scope.project}"):\n${lines.join("\n")}\n\nFetch full code with get_chunk, or refine with find/explore.${fallbackNote}`
+                  : `codesearch returned no results for "${query}" in project "${scope.project}". Try different wording, or mode literal with regex=true for exact syntax.${fallbackNote}`,
               )
               if (settings.log.commands) log(`/codesearch "${truncate(query, 80)}" -> ${lines.length} hit(s)`)
             } catch (err) {
@@ -2355,6 +2463,10 @@ export default {
               chunks: repo?.total_chunks,
               model: repo?.model,
               lockStatus: repo?.lock_status,
+              vectorBackend: repo?.vector_backend,
+              vectorBackendState: repo ? semanticBackendState(repo) : undefined,
+              pendingRemoteWrites: repo?.pending_remote_writes,
+              lastFlushError: repo?.last_flush_error,
               serveUrl: url,
               serveHealth: health.state,
             }
