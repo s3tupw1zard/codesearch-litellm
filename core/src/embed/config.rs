@@ -174,6 +174,20 @@ impl EmbedConfig {
         // Endpoint and key are deliberately not persisted per index: a changed
         // endpoint serving the same model is allowed, and the key never affects
         // vectors. Everything that changes vector values is covered here.
+        //
+        // The "openai" shape is byte-for-byte the pre-LiteLLM identity so that
+        // indexes built by earlier releases keep opening without --force.
+        if self.provider() == "openai" {
+            let identity = serde_json::json!([
+                "openai",
+                self.model,
+                self.embed_dimensions,
+                self.embed_query_prefix,
+                self.embed_document_prefix,
+                self.embed_max_input_bytes
+            ]);
+            return format!("openai-{}", Self::hash_identity(&identity));
+        }
         let identity = serde_json::json!([
             self.provider(),
             "openai-compatible",
@@ -181,14 +195,16 @@ impl EmbedConfig {
             self.embed_dimensions,
             self.embed_query_prefix,
             self.embed_document_prefix,
-            self.embed_max_input_bytes,
-            "l2-normalized"
+            self.embed_max_input_bytes
         ]);
-        let hex = Sha256::digest(identity.to_string().as_bytes())
+        format!("{}-{}", self.provider(), Self::hash_identity(&identity))
+    }
+
+    fn hash_identity(identity: &serde_json::Value) -> String {
+        Sha256::digest(identity.to_string().as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        format!("{}-{hex}", self.provider())
+            .collect::<String>()
     }
 
     pub fn transform(&self, text: &str, query: bool) -> String {

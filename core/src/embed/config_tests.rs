@@ -45,6 +45,41 @@ fn transforms_truncate_on_utf8_boundary_and_isolate_identity() {
 }
 
 #[test]
+fn openai_fingerprint_is_byte_identical_to_the_previous_release() {
+    let config = EmbedConfig {
+        embed_dimensions: Some(4096),
+        embed_query_prefix: "query: ".into(),
+        embed_document_prefix: "document: ".into(),
+        ..remote()
+    };
+    // Deliberately reimplement the pre-LiteLLM formula here instead of calling
+    // the production helper: a shared helper would keep passing if both sides
+    // drifted together.
+    let legacy = serde_json::json!([
+        "openai",
+        config.model,
+        config.embed_dimensions,
+        config.embed_query_prefix,
+        config.embed_document_prefix,
+        config.embed_max_input_bytes
+    ]);
+    let hex = Sha256::digest(legacy.to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(config.fingerprint(), format!("openai-{hex}"));
+
+    // Same model and transformations, different provider: the litellm identity
+    // is deliberately distinct and names its own provider prefix.
+    let litellm = EmbedConfig {
+        embed_provider: Some("litellm".into()),
+        ..config.clone()
+    };
+    assert_ne!(litellm.fingerprint(), config.fingerprint());
+    assert!(litellm.fingerprint().starts_with("litellm-"));
+}
+
+#[test]
 fn litellm_is_a_remote_provider_with_its_own_fingerprint_identity() {
     let openai = EmbedConfig {
         embed_dimensions: Some(4096),

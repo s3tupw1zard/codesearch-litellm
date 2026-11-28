@@ -11,6 +11,56 @@ fn identity(fingerprint: &str) -> BackendIdentity {
 }
 
 #[test]
+fn previous_release_openai_metadata_validates_without_force_and_litellm_rejects_it() {
+    use crate::embed::EmbedConfig;
+    use sha2::{Digest, Sha256};
+
+    let openai = EmbedConfig {
+        embed_provider: Some("openai".into()),
+        embed_base_url: Some("http://localhost:4000/v1".into()),
+        embed_dimensions: Some(4096),
+        embed_query_prefix: "query: ".into(),
+        embed_document_prefix: "document: ".into(),
+        model: "bedrock/model".into(),
+        ..Default::default()
+    };
+    // The exact identity array the pre-LiteLLM release hashed.
+    let legacy = serde_json::json!([
+        "openai",
+        openai.model,
+        openai.embed_dimensions,
+        openai.embed_query_prefix,
+        openai.embed_document_prefix,
+        openai.embed_max_input_bytes
+    ]);
+    let hex = Sha256::digest(legacy.to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let legacy_fingerprint = format!("openai-{hex}");
+    assert_eq!(openai.fingerprint(), legacy_fingerprint);
+
+    let dir = tempfile::tempdir().unwrap();
+    write_identity(dir.path(), &identity(&legacy_fingerprint), 0).unwrap();
+    assert_eq!(
+        load_and_validate(dir.path(), &identity(&openai.fingerprint()), false)
+            .expect("a legacy openai index must keep opening without --force"),
+        0
+    );
+
+    let litellm = EmbedConfig {
+        embed_provider: Some("litellm".into()),
+        ..openai
+    };
+    let error = load_and_validate(dir.path(), &identity(&litellm.fingerprint()), false)
+        .expect_err("a litellm configuration must not adopt an openai index");
+    let text = format!("{error:#}");
+    assert!(text.contains(&legacy_fingerprint), "{text}");
+    assert!(text.contains(&litellm.fingerprint()), "{text}");
+    assert!(text.contains("--force"), "{text}");
+}
+
+#[test]
 fn changed_embedding_fingerprint_is_rejected_with_a_force_hint() {
     let dir = tempfile::tempdir().unwrap();
     let stored = identity("litellm-oldhash");
