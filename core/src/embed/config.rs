@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 #[derive(Clone, Debug, Args, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmbedConfig {
-    #[arg(long, global = true, env = "CODESEARCH_EMBED_PROVIDER", value_parser = ["fastembed", "openai"])]
+    #[arg(long, global = true, env = "CODESEARCH_EMBED_PROVIDER", value_parser = ["fastembed", "openai", "litellm"])]
     pub embed_provider: Option<String>,
     #[arg(long, global = true, env = "CODESEARCH_EMBED_BASE_URL")]
     pub embed_base_url: Option<String>,
@@ -57,6 +57,16 @@ pub struct EmbedConfig {
         default_value_t = 24000
     )]
     pub embed_max_input_bytes: usize,
+    /// Name of the environment variable that holds the optional bearer key.
+    /// Only the name is configured; the value is read at request time and never
+    /// persisted, logged or placed in an index.
+    #[arg(
+        long,
+        global = true,
+        env = "CODESEARCH_EMBED_API_KEY_ENV",
+        default_value = "CODESEARCH_EMBED_API_KEY"
+    )]
+    pub embed_api_key_env: String,
     #[arg(skip)]
     pub model: String,
 }
@@ -73,6 +83,7 @@ impl Default for EmbedConfig {
             embed_query_prefix: String::new(),
             embed_document_prefix: String::new(),
             embed_max_input_bytes: 24000,
+            embed_api_key_env: "CODESEARCH_EMBED_API_KEY".into(),
             model: String::new(),
         }
     }
@@ -84,23 +95,49 @@ pub fn active_config() -> &'static EmbedConfig {
 }
 
 impl EmbedConfig {
+    /// Providers that use the OpenAI-compatible HTTP transport.
+    pub fn is_remote_provider(name: &str) -> bool {
+        matches!(name, "openai" | "litellm")
+    }
+
+    /// Active provider name. `fastembed` is the local default.
+    pub fn provider(&self) -> &str {
+        self.embed_provider.as_deref().unwrap_or("fastembed")
+    }
+
     pub fn remote(&self) -> bool {
-        self.embed_provider.as_deref() == Some("openai")
+        Self::is_remote_provider(self.provider())
+    }
+
+    /// Environment variable name that may hold the bearer key. The value itself
+    /// is never part of the configuration.
+    pub fn api_key_env(&self) -> &str {
+        &self.embed_api_key_env
     }
 
     pub fn validate(&self) -> Result<()> {
         if !matches!(
             self.embed_provider.as_deref(),
-            None | Some("fastembed") | Some("openai")
+            None | Some("fastembed") | Some("openai") | Some("litellm")
         ) {
-            bail!("Unknown embedding provider; use fastembed or openai");
+            bail!("Unknown embedding provider; use fastembed, openai or litellm");
         }
         if !self.remote() {
             return Ok(());
         }
         self.endpoint()?;
         if self.model.is_empty() {
-            bail!("OpenAI embeddings require an explicit --model");
+            bail!("Remote embeddings require an explicit --model");
+        }
+        if self.embed_api_key_env.is_empty()
+            || !self
+                .embed_api_key_env
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            bail!(
+                "Embedding API key environment variable name must contain only ASCII letters, digits and underscores"
+            );
         }
         if self.embed_dimensions == Some(0)
             || self.embed_batch_size == 0
@@ -134,21 +171,40 @@ impl EmbedConfig {
     }
 
     pub fn fingerprint(&self) -> String {
-        // Endpoint is deliberately not persisted per index. A changed endpoint serving
-        // the same model is allowed; model/dimension/input transformations must match.
+        // Endpoint and key are deliberately not persisted per index: a changed
+        // endpoint serving the same model is allowed, and the key never affects
+        // vectors. Everything that changes vector values is covered here.
+        //
+        // The "openai" shape is byte-for-byte the pre-LiteLLM identity so that
+        // indexes built by earlier releases keep opening without --force.
+        if self.provider() == "openai" {
+            let identity = serde_json::json!([
+                "openai",
+                self.model,
+                self.embed_dimensions,
+                self.embed_query_prefix,
+                self.embed_document_prefix,
+                self.embed_max_input_bytes
+            ]);
+            return format!("openai-{}", Self::hash_identity(&identity));
+        }
         let identity = serde_json::json!([
-            "openai",
+            self.provider(),
+            "openai-compatible",
             self.model,
             self.embed_dimensions,
             self.embed_query_prefix,
             self.embed_document_prefix,
             self.embed_max_input_bytes
         ]);
-        let hex = Sha256::digest(identity.to_string().as_bytes())
+        format!("{}-{}", self.provider(), Self::hash_identity(&identity))
+    }
+
+    fn hash_identity(identity: &serde_json::Value) -> String {
+        Sha256::digest(identity.to_string().as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        format!("openai-{hex}")
+            .collect::<String>()
     }
 
     pub fn transform(&self, text: &str, query: bool) -> String {

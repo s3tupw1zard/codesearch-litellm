@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 
 struct Mock {
@@ -62,6 +62,12 @@ impl Mock {
             embed_dimensions: Some(2),
             embed_timeout_secs: 3,
             ..Default::default()
+        }
+    }
+    fn config_for(&self, provider: &str) -> EmbedConfig {
+        EmbedConfig {
+            embed_provider: Some(provider.into()),
+            ..self.config()
         }
     }
 }
@@ -274,4 +280,71 @@ fn http_deadline_bounds_retry_after() {
     let error = embedder.embed_query("query").unwrap_err().to_string();
     assert!(error.contains("deadline"), "unexpected error: {error:#}");
     assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+#[serial_test::serial]
+fn litellm_provider_uses_openai_transport_and_env_reference() {
+    let _env = crate::testing::EnvRestore::set(&[
+        ("CODESEARCH_EMBED_API_KEY", "wrong-secret"),
+        ("QA_LITELLM_EMBED_KEY", "litellm-secret"),
+    ]);
+    let server = Mock::new(vec![success(1)]);
+    let mut config = server.config_for("litellm");
+    config.embed_api_key_env = "QA_LITELLM_EMBED_KEY".into();
+    let mut embedder = OpenAiEmbedder::new(config).unwrap();
+    assert_eq!(embedder.embed_query("query").unwrap(), vec![0.6, 0.8]);
+    let captured = server.requests.lock().unwrap();
+    let headers = captured[0].0.to_lowercase();
+    assert!(headers.contains("authorization: bearer litellm-secret"));
+    assert!(!headers.contains("wrong-secret"));
+}
+
+#[test]
+fn configured_dimension_mismatch_is_an_explicit_error() {
+    let server = Mock::new(vec![success(1)]);
+    let mut config = server.config();
+    config.embed_dimensions = Some(3);
+    let mut embedder = OpenAiEmbedder::new(config).unwrap();
+    let error = format!("{:#}", embedder.embed_query("query").unwrap_err());
+    assert!(
+        error.contains("dimension mismatch") && error.contains("expected 3"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn auth_failure_names_the_configured_env_var_without_the_secret() {
+    let _env = crate::testing::EnvRestore::set(&[("QA_EMBED_AUTH_KEY", "super-secret-value")]);
+    let server = Mock::new(vec![(401, String::new(), "super-secret-value".into())]);
+    let mut config = server.config();
+    config.embed_api_key_env = "QA_EMBED_AUTH_KEY".into();
+    let mut embedder = OpenAiEmbedder::new(config).unwrap();
+    let error = format!("{:#}", embedder.embed_query("query").unwrap_err());
+    assert!(error.contains("401") && error.contains("QA_EMBED_AUTH_KEY"));
+    assert!(!error.contains("super-secret-value"));
+}
+
+#[test]
+#[serial_test::serial]
+fn cached_batch_embedder_serves_a_repeat_without_a_second_request() {
+    let _env = crate::testing::EnvRestore::remove(&["CODESEARCH_EMBED_API_KEY"]);
+    let server = Mock::new(vec![success(1)]);
+    let embedder: Box<dyn crate::embed::Embedder> =
+        Box::new(OpenAiEmbedder::new(server.config()).unwrap());
+    let batch = crate::embed::BatchEmbedder::new(Arc::new(Mutex::new(embedder)));
+    let mut cached = crate::embed::CachedBatchEmbedder::with_memory_limit(batch, 8);
+    let chunk = crate::chunker::Chunk::new(
+        "fn cached() {}".to_string(),
+        0,
+        1,
+        crate::chunker::ChunkKind::Function,
+        "cached.rs".to_string(),
+    );
+    let first = cached.embed_chunks(vec![chunk.clone()]).unwrap();
+    let second = cached.embed_chunks(vec![chunk]).unwrap();
+    assert_eq!(first[0].embedding, second[0].embedding);
+    assert_eq!(cached.cache().stats().hits, 1);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
