@@ -106,10 +106,6 @@ pub struct VectorBackendConfig {
     /// NAME of the environment variable holding the vector-service API key.
     #[arg(long, global = true, env = "CODESEARCH_VECTOR_API_KEY_ENV")]
     pub vector_api_key_env: Option<String>,
-    /// NAME of an optional separate environment variable for the embedding
-    /// endpoint key (defaults to the vector-service key when unset).
-    #[arg(long, global = true, env = "CODESEARCH_VECTOR_EMBEDDING_API_KEY_ENV")]
-    pub vector_embedding_api_key_env: Option<String>,
     /// Vector store / collection name (remote backends only).
     #[arg(long, global = true, env = "CODESEARCH_VECTOR_STORE")]
     pub vector_store: Option<String>,
@@ -192,7 +188,6 @@ impl Default for VectorBackendConfig {
             vector_backend: "local".to_owned(),
             vector_base_url: None,
             vector_api_key_env: None,
-            vector_embedding_api_key_env: None,
             vector_store: None,
             vector_provider: None,
             vector_batch_size: 128,
@@ -254,9 +249,6 @@ impl VectorBackendConfig {
         }
         if let Some(name) = self.vector_api_key_env.as_deref() {
             validate_env_name(name, "--vector-api-key-env")?;
-        }
-        if let Some(name) = self.vector_embedding_api_key_env.as_deref() {
-            validate_env_name(name, "--vector-embedding-api-key-env")?;
         }
         if let Some(base) = self.vector_base_url.as_deref() {
             validate_base_url(base)?;

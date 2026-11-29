@@ -123,7 +123,6 @@ codesearch never writes it.
 | `--vector-timeout-secs` | `CODESEARCH_VECTOR_TIMEOUT_SECS` | `60` | Whole-request timeout |
 | `--vector-connect-timeout-secs` | `CODESEARCH_VECTOR_CONNECT_TIMEOUT_SECS` | `10` | TCP/TLS connect timeout |
 | `--vector-retry-limit` | `CODESEARCH_VECTOR_RETRY_LIMIT` | `3` | Retries after the first attempt (`3` means up to four attempts) |
-| `--vector-embedding-api-key-env` | `CODESEARCH_VECTOR_EMBEDDING_API_KEY_ENV` | none | Accepted and validated, but **has no effect** in this build; use `--embed-api-key-env` |
 | `--vector-max-concurrency` | `CODESEARCH_VECTOR_MAX_CONCURRENCY` | `4` | Accepted and validated, but **has no effect**; flushes are sequential |
 | `--vector-offline` | `CODESEARCH_VECTOR_OFFLINE` | `error` | Accepted (`error`/`queue`), but **has no effect**; outage handling is always the durable ledger described below |
 | `--vector-auto-create-stores` | `CODESEARCH_VECTOR_AUTO_CREATE_STORES` | `false` | Accepted, but **has no effect**; codesearch never creates collections |
@@ -137,7 +136,10 @@ missing flag.
 
 Remote embeddings are independent of the vector backend: you can use local
 fastembed with remote vectors, or remote embeddings with the local vector
-backend. The following flags apply to the remote embedding path.
+backend. codesearch computes embeddings itself and the remote store only
+receives vectors, so the embedding and vector endpoints are independent and may
+use different proxies or keys. The following flags apply to the remote
+embedding path.
 
 | Flag | Environment variable | Default | Meaning |
 |---|---|---|---|

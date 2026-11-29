@@ -39,8 +39,6 @@ fn cli_parses_every_vector_setting() {
         "https://litellm.example.com",
         "--vector-api-key-env",
         "LITELLM_KEY",
-        "--vector-embedding-api-key-env",
-        "EMBED_KEY",
         "--vector-store",
         "codesearch-prod",
         "--vector-provider",
@@ -67,10 +65,6 @@ fn cli_parses_every_vector_setting() {
         Some("https://litellm.example.com")
     );
     assert_eq!(config.vector_api_key_env.as_deref(), Some("LITELLM_KEY"));
-    assert_eq!(
-        config.vector_embedding_api_key_env.as_deref(),
-        Some("EMBED_KEY")
-    );
     assert_eq!(config.vector_store.as_deref(), Some("codesearch-prod"));
     assert_eq!(config.vector_provider.as_deref(), Some("milvus"));
     assert_eq!(config.vector_batch_size, 64);
@@ -187,13 +181,6 @@ fn rejects_invalid_credential_references() {
             config.validate().is_err(),
             "env reference {bad:?} should be rejected"
         );
-    }
-    for bad in ["lower-case", "WITH SPACE"] {
-        let config = VectorBackendConfig {
-            vector_embedding_api_key_env: Some(bad.into()),
-            ..VectorBackendConfig::default()
-        };
-        assert!(config.validate().is_err());
     }
 }
 
