@@ -382,6 +382,15 @@ rebuild completes.
   not give it direct database credentials. If stronger isolation is required,
   separate Milvus users and tokens per LiteLLM store are the boundary;
   namespaces are not.
+- **The key scope is not a hard boundary.** LiteLLM 1.111.0 authorizes the
+  Milvus pass-through on the raw request path and normalizes it only
+  afterwards, so a path that contains a read fragment plus a dot segment (for
+  example `entities/search/../delete`) can pass a read-only index grant and
+  reach the upstream endpoint. Give the underlying Milvus user no delete, drop
+  or schema rights, and keep one collection set per trust domain; that
+  database-level separation, not the virtual-key grant, is the real isolation.
+  codesearch itself never builds such paths — it sends fixed endpoints — but
+  the proxy behaviour means key scope alone cannot be relied on.
 - **Credentials.** Only the *name* of the environment variable is configured.
   The value is read at request time, never persisted, and redacted from error
   output. Error bodies are truncated before they reach logs or agent output.
